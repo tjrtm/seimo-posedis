@@ -67,6 +67,64 @@ function pickWeighted(rng, entries) {
     return entries[entries.length - 1][0];
 }
 
+// ---- Face identity and skin (statistical model + chromophore skin tone).
+
+// Per-mode "masculinity" loading of the first identity modes of the head
+// model, measured from landmark distances (jaw/face height/brow ridge/nose
+// up, lip height down). Used to keep shape cues consistent with gender.
+const IDENTITY_DIMORPHISM = [-3.7, 0.9, -0.2, 0.9, 1.4, -0.7, -1.1, -0.3, 0.6, 0, -0.1, 0.2];
+const IDENTITY_SIGMA = [0.55, 0.62, 0.66, 0.66, 0.7, 0.7, 0.72, 0.72];
+
+// Draws plausible adult faces: shrunken variance (tails produce caricatures),
+// a bounded overall distance from the mean face, and a sex-consistent shift
+// along the dimorphism direction.
+function constrainIdentity(raw, female, rng) {
+    const id = raw.map((g, i) => {
+        const sigma = i < IDENTITY_SIGMA.length ? IDENTITY_SIGMA[i] : 0.74;
+        return Math.max(-1.9, Math.min(1.9, g * sigma));
+    });
+    let norm = Math.hypot(...id);
+    const maxNorm = 4.4;
+    if (norm > maxNorm) {
+        for (let i = 0; i < id.length; i++) id[i] *= maxNorm / norm;
+    }
+    const dm = Math.hypot(...IDENTITY_DIMORPHISM);
+    // Project out the current dimorphism component and set a sex-typical one.
+    let along = 0;
+    for (let i = 0; i < IDENTITY_DIMORPHISM.length; i++) along += id[i] * IDENTITY_DIMORPHISM[i] / dm;
+    const target = (female ? -0.75 : 0.55) + (rng() - 0.5) * 0.5;
+    for (let i = 0; i < IDENTITY_DIMORPHISM.length; i++) id[i] += (target - along) * IDENTITY_DIMORPHISM[i] / dm;
+    return id;
+}
+
+// Two-layer chromophore reflectance (same model as the skin shader), used for
+// a representative linear-RGB skin colour (necklines, fallbacks).
+export function chromophoreRgb(mel, hb, car) {
+    const dermis = [0.88, 0.8, 0.72];
+    const sMel = [0.32, 0.53, 0.82];
+    const sHb = [0.05, 1.0, 0.7];
+    const sCar = [0.0, 0.1, 1.0];
+    return dermis.map((d, i) => d * Math.exp(-(mel * sMel[i] + hb * 0.95 * sHb[i] + 0.04 * 0.6 + car * sCar[i])));
+}
+
+// Natural skin tone for the regional population: mostly fair, with neutral
+// to slightly warm or olive undertones; no tinting of a single colour.
+function deriveSkinTone(rng, female, ageT) {
+    const g = () => {
+        const u = Math.max(1e-9, rng());
+        return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * rng());
+    };
+    let melanin = 0.58 * Math.exp(0.2 * g());
+    if (rng() < 0.05) melanin = 0.9 + rng() * 0.6;                 // olive / tanned minority
+    melanin = Math.max(0.32, Math.min(1.6, melanin * (female ? 0.95 : 1.0)));
+    const hemoglobin = Math.max(0.22, Math.min(0.42, 0.29 + 0.03 * g() + ageT * 0.03 + (female ? -0.012 : 0.015)));
+    const olive = Math.max(0, (melanin - 0.7) * 0.2);
+    const carotene = Math.max(0.02, Math.min(0.25, 0.045 + Math.abs(g()) * 0.03 + olive));
+    const freckled = rng() < 0.12 && melanin < 0.6;
+    const spots = Math.min(0.95, (freckled ? 0.5 + rng() * 0.4 : 0.1 + rng() * 0.15) + ageT * 0.3);
+    return { melanin, hemoglobin, carotene, spots, spotOffset: [rng(), rng()] };
+}
+
 // Party accent colours (ties, scarves, pins); sRGB hex.
 const PARTY_ACCENTS = {
     'LSDP': '#9e2a2b', 'TS-LKD': '#24508f', 'Nemuno aušra': '#5c2a7a', 'DSVL': '#2f6e4f',
@@ -86,7 +144,8 @@ const SKIN_TONES = [
     ['#e9c6ad', 4], ['#e2b99d', 5], ['#d8ab8c', 4], ['#efcfb9', 3], ['#cf9f80', 2], ['#c39272', 1], ['#b7845f', 0.5]
 ];
 const HAIR_COLORS = [
-    ['#2a1d14', 3], ['#3b2a1c', 4], ['#53392a', 4], ['#6e4f35', 3], ['#8c6a46', 2], ['#a88458', 1.5], ['#b89a6b', 1], ['#5a2f1d', 0.6], ['#151210', 1]
+    // Dark to ash-blond browns (Baltic population: mostly ashy, few warm/red).
+    ['#2a1d14', 3], ['#3b2a1c', 4], ['#4f3a2b', 4], ['#65503d', 3], ['#7f6a52', 2], ['#97815f', 1.5], ['#ab9776', 1], ['#5a2f1d', 0.6], ['#151210', 1]
 ];
 const EYE_COLORS = [
     // [inner (near pupil), outer] sRGB
@@ -97,6 +156,85 @@ const EYE_COLORS = [
     [['#4a2b14', '#3a2412'], 2],   // brown
     [['#6b4a2a', '#4d6070'], 1]    // mixed
 ];
+
+// Grooming detail: hairline shape, flow, texture, brow/lash/beard trims.
+function deriveHairDetail(rng, { female, ageT, hairStyle, facialHair, finalGrey }) {
+    const r = () => rng();
+    let hairline = { front: 0, temple: 0, crown: 0, diffuse: 0 };
+    if (!female) {
+        // Mature male hairline: temples recede a little with age even in full heads.
+        hairline.temple = Math.min(1, 0.15 + ageT * 0.45 * r());
+        if (hairStyle === 'receding') {
+            const pattern = pickWeighted(rng, [['temples', 3], ['frontal', 2], ['crown', 2], ['diffuse', 1.2]]);
+            hairline = {
+                temples: { front: 0.35, temple: 1.0, crown: 0.25, diffuse: 0.1 },
+                frontal: { front: 0.85, temple: 0.75, crown: 0.35, diffuse: 0.15 },
+                crown: { front: 0.25, temple: 0.6, crown: 0.95, diffuse: 0.2 },
+                diffuse: { front: 0.5, temple: 0.6, crown: 0.6, diffuse: 0.55 }
+            }[pattern];
+            hairline.pattern = pattern;
+        }
+    } else {
+        hairline.temple = r() * 0.2;
+    }
+    hairline.peak = r() < 0.22 ? 0.4 + r() * 0.6 : 0;           // widow's peak
+    hairline.irregular = 0.5 + r() * 0.5;
+    const menPattern = {
+        short_side: r() < 0.7 ? 'side' : 'back', side_part: 'side', swept: 'back', medium: 'side',
+        crew: 'crew', buzz: 'whorl', receding: r() < 0.55 ? 'side' : 'back', bald_fringe: 'back', bald: 'whorl'
+    };
+    const centrePart = female && r() < 0.4;
+    const hair = {
+        pattern: female ? 'part' : menPattern[hairStyle] || 'side',
+        hairline,
+        partOffset: centrePart ? 0.2 * (r() - 0.5) : (female ? 1.6 + r() * 1.6 : 2.6 + r() * 0.9),
+        partGap: female ? 0.5 + r() * 0.5 : (hairStyle === 'side_part' ? 0.7 + r() * 0.3 : r() * 0.6),
+        fringe: female && (hairStyle === 'bob' || hairStyle === 'pixie') && r() < 0.35,
+        wave: r() < 0.25 ? 0.4 + r() * 0.6 : r() * 0.15,
+        frizz: (0.15 + r() * 0.45) * (0.6 + ageT * 0.6),
+        flyaway: 0.3 + r() * 0.7,
+        thickness: (0.85 + r() * 0.3) * (1 + finalGrey * 0.15),
+        topThin: female ? r() * ageT * 0.2 : r() * ageT * 0.45,
+        sideburn: 0.4 + r() * 0.6,
+        whorl: [0.6 + r() * 1.0, (r() - 0.5) * 1.5],
+        lighten: r() * 0.25                                      // sun-bleached / lighter outer layer
+    };
+    const brows = {
+        length: 0.85 + r() * 0.3,
+        bushy: female ? r() * 0.25 : r() * 0.7 + ageT * 0.3,
+        unruly: female ? 0 : ageT * r(),                          // long wiry hairs with age
+        tail: 0.6 + r() * 0.4
+    };
+    const lashes = {
+        length: female ? 1.08 + r() * 0.22 : 0.82 + r() * 0.2,
+        density: female ? 1.0 + r() * 0.2 : 0.75 + r() * 0.25,
+        mascara: female && r() < 0.65
+    };
+    const facialHairDetail = {
+        trimLength: facialHair === 'full_beard' ? 1.0 + r() * 1.2 : facialHair === 'short_beard' ? 0.35 + r() * 0.4
+            : facialHair === 'goatee' ? 0.5 + r() * 0.7 : facialHair === 'mustache' ? 0.7 + r() * 0.4 : 0.12 + r() * 0.18,
+        cheekLine: (r() - 0.5) * 1.2,                             // cm, + = higher cheek line
+        redTint: r() * 0.6,
+        goateeWidth: 2.0 + r() * 1.0,
+        connected: r() < 0.6                                      // goatee joins the moustache
+    };
+    return { hair, brows, lashes, facialHair: facialHairDetail };
+}
+
+// Extra tailoring details on their own random stream (keeps other traits stable).
+function wardrobeExtras(seed, tiePattern, tieColor, accent) {
+    const r = mulberry32(seed ^ 0x7e11a5);
+    const plain = tiePattern === 0;
+    return {
+        // 0 plain, 1 repp stripes, 2 neat dots, 3 woven micro-check
+        tiePattern: plain && r() < 0.35 ? 3 : tiePattern,
+        tieAccent: tieColor === accent
+            ? mixRgb(tieColor, [0.75, 0.72, 0.66], 0.55)
+            : mixRgb(accent, [0.8, 0.78, 0.72], 0.25),
+        pocketSquare: r() < 0.22,
+        pinStyle: r() < 0.45 ? 'flag' : 'party'
+    };
+}
 
 export function derivePersona(info = {}) {
     const name = (info.name || '').trim();
@@ -115,11 +253,16 @@ export function derivePersona(info = {}) {
     const identity = [];
     for (let i = 0; i < 32; i++) {
         const falloff = i < 4 ? 1.05 : i < 12 ? 1.0 : 0.9;
-        identity.push(Math.max(-2.6, Math.min(2.6, gaussian(rng) * falloff)));
+        identity.push(gaussian(rng) * falloff);
     }
+    // Skin and face-shape constraints use their own stream (main sequence unchanged).
+    const faceRng = mulberry32(seed ^ 0x2c1b3c6d);
+    const plausibleIdentity = constrainIdentity(identity, female, faceRng);
 
     const skinHex = pickWeighted(rng, SKIN_TONES);
-    const skin = hexToLinear(skinHex);
+    const tone = deriveSkinTone(faceRng, female, ageT);
+    const skin = chromophoreRgb(tone.melanin, tone.hemoglobin, tone.carotene);
+    void skinHex;   // legacy palette draw kept so later traits stay stable
     const redness = Math.min(1, 0.35 + rng() * 0.35 + (female ? -0.05 : 0.1) + ageT * 0.2);
 
     // Hair.
@@ -133,8 +276,10 @@ export function derivePersona(info = {}) {
 
     let hairStyle;
     if (female) {
+        // Older women favour shorter, set styles; one draw either way.
         hairStyle = pickWeighted(rng, [
-            ['bob', 3], ['long', 2.5], ['shoulder', 3], ['pixie', 1.5], ['updo', 2], ['ponytail', 1]
+            ['bob', 3 + ageT * 1.5], ['long', 2.5 * (1 - ageT * 0.6)], ['shoulder', 3], ['pixie', 1.5 + ageT * 1.5],
+            ['updo', 2], ['ponytail', 1 * (1 - ageT * 0.5)]
         ]);
     } else {
         const baldness = ageT * 0.7 + rng() * 0.5;
@@ -183,6 +328,10 @@ export function derivePersona(info = {}) {
     const earrings = female && rng() < 0.55;
     const collar = female ? pickWeighted(rng, [['blouse', 3], ['crew', 1.5], ['shirt', 1.5]]) : 'shirt';
 
+    // Hair detail traits draw from their own stream so the main sequence
+    // (face, clothing) stays stable when grooming rules change.
+    const detail = deriveHairDetail(mulberry32(seed ^ 0x68a1c3e5), { female, ageT, hairStyle, facialHair, finalGrey });
+
     // Speaking style / energy.
     const energy = /emocing|aistring|kovoting|energing|aktyv|ugning|griezt/.test(personaText) ? 0.75
         : /ram|santur|diplomat|analit|nuosekl|dalykisk/.test(personaText) ? 0.35 : 0.5;
@@ -195,7 +344,7 @@ export function derivePersona(info = {}) {
         female,
         age,
         ageT,
-        identity,
+        identity: plausibleIdentity,
         build: {
             headScale: (female ? 0.94 : 1.0) * (0.98 + rng() * 0.05),
             fullness: Math.max(0, Math.min(1, rng() * 0.75 + ageT * 0.25)),
@@ -206,6 +355,11 @@ export function derivePersona(info = {}) {
         },
         skin: {
             base: skin,
+            melanin: tone.melanin,
+            hemoglobin: tone.hemoglobin,
+            carotene: tone.carotene,
+            spots: tone.spots,
+            spotOffset: tone.spotOffset,
             redness,
             mottle: 0.25 + rng() * 0.35,
             peri: 0.25 + ageT * 0.45 + rng() * 0.15,
@@ -223,10 +377,12 @@ export function derivePersona(info = {}) {
             partSide,
             density: 0.8 + rng() * 0.2,
             volume: 0.6 + rng() * 0.5,
-            recession: hairStyle === 'receding' ? 0.5 + rng() * 0.5 : (!female ? Math.max(0, ageT - 0.35) * rng() * 0.6 : 0)
+            recession: hairStyle === 'receding' ? 0.5 + rng() * 0.5 : (!female ? Math.max(0, ageT - 0.35) * rng() * 0.6 : 0),
+            ...detail.hair
         },
-        brows: { thickness: browThickness, color: browColor, density: 0.7 + rng() * 0.3, arch: rng() },
-        facialHair: { style: facialHair, density: 0.55 + rng() * 0.45, length: 0.4 + rng() * 0.6 },
+        brows: { thickness: browThickness, color: browColor, density: 0.7 + rng() * 0.3, arch: rng(), ...detail.brows },
+        facialHair: { style: facialHair, density: 0.55 + rng() * 0.45, length: 0.4 + rng() * 0.6, ...detail.facialHair },
+        lashes: detail.lashes,
         eyes: {
             inner: hexToLinear(eyePair[0]),
             outer: hexToLinear(eyePair[1]),
@@ -245,7 +401,8 @@ export function derivePersona(info = {}) {
             earrings,
             collar,
             lapel: female ? (rng() > 0.3) : true,
-            pin: rng() < 0.3
+            pin: rng() < 0.3,
+            ...wardrobeExtras(seed, tiePattern, tieColor, accent)
         },
         teeth: mixRgb(hexToLinear('#efe9dc'), hexToLinear('#d9c9a4'), ageT * 0.6 + rng() * 0.2),
         energy

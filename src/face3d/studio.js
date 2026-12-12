@@ -11,10 +11,15 @@ function softbox(scene, color, intensity, w, h, position, target) {
     return mesh;
 }
 
-/** Builds a small HDR-ish studio scene and pre-filters it into an env map. */
+/**
+ * Builds a small HDR studio scene and pre-filters it into an env map. The
+ * softboxes sit where the punctual lights are, so reflections (catchlights,
+ * skin sheen) and direct lighting agree.
+ */
 export function createStudioEnvironment(renderer) {
     const envScene = new THREE.Scene();
-    // Room shell: dark warm walls with a gradient (vertex colours).
+    // Room shell: dim neutral-grey studio, slightly darker behind the subject,
+    // faintly warm floor (desks) and cool ceiling.
     const room = new THREE.SphereGeometry(10, 48, 24);
     const colors = [];
     const pos = room.attributes.position;
@@ -23,26 +28,26 @@ export function createStudioEnvironment(renderer) {
         const z = pos.getZ(i) / 10;
         const floor = Math.max(0, -y);
         const back = Math.max(0, -z);
-        // Warm wood-tinted lower half, cooler upper half, darker behind the subject.
-        const r = 0.11 + 0.06 * floor - 0.04 * back + 0.03 * Math.max(0, y);
-        const g = 0.085 + 0.04 * floor - 0.03 * back + 0.035 * Math.max(0, y);
-        const b = 0.07 + 0.02 * floor - 0.02 * back + 0.05 * Math.max(0, y);
+        const ceil = Math.max(0, y);
+        const r = 0.075 + 0.035 * floor - 0.03 * back + 0.015 * ceil;
+        const g = 0.072 + 0.025 * floor - 0.03 * back + 0.018 * ceil;
+        const b = 0.072 + 0.015 * floor - 0.028 * back + 0.024 * ceil;
         colors.push(r, g, b);
     }
     room.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
     envScene.add(new THREE.Mesh(room, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide })));
     const target = new THREE.Vector3(0, 0, 0);
-    // Key: large octabox camera-left, above eye line.
-    softbox(envScene, 0xfff2e2, 9.0, 3.2, 3.2, new THREE.Vector3(-4.2, 2.6, 5.0), target);
-    // Fill: broad, dim, slightly cool, camera-right.
-    softbox(envScene, 0xe6eeff, 2.2, 4.0, 3.0, new THREE.Vector3(5.2, 0.6, 4.2), target);
-    // Rim strips behind the speaker.
-    softbox(envScene, 0xfff0dd, 7.0, 0.8, 4.5, new THREE.Vector3(-4.5, 1.5, -5.5), target);
-    softbox(envScene, 0xdfe8ff, 5.5, 0.8, 4.5, new THREE.Vector3(4.8, 1.2, -5.2), target);
-    // Overhead practicals of the chamber.
-    softbox(envScene, 0xffe0b0, 3.0, 6.0, 1.0, new THREE.Vector3(0, 7.5, 0.5), target);
-    // Warm floor bounce (wood desks).
-    softbox(envScene, 0x6b4a30, 1.2, 12, 6, new THREE.Vector3(0, -6, 2), target);
+    // Key: large octabox camera-left, ~40 deg round and ~30 deg above eye line.
+    softbox(envScene, KEY_COLOR, 7.5, 3.4, 3.8, KEY_DIR.clone().multiplyScalar(6.5), target);
+    // Fill: broad, dim, cooler, camera-right and lower.
+    softbox(envScene, FILL_COLOR, 0.8, 4.5, 3.2, FILL_DIR.clone().multiplyScalar(6.5), target);
+    // Rim / hair strips behind the speaker.
+    softbox(envScene, 0xfff4e8, 6.0, 0.7, 4.0, new THREE.Vector3(-4.6, 2.4, -5.2), target);
+    softbox(envScene, 0xe9efff, 4.5, 0.7, 4.0, new THREE.Vector3(4.8, 2.0, -5.0), target);
+    // Overhead chamber lighting (broad, dim).
+    softbox(envScene, 0xfff3e2, 1.4, 6.0, 2.0, new THREE.Vector3(0, 7.5, 0.5), target);
+    // Floor bounce (desks, carpet): low, slightly warm.
+    softbox(envScene, 0x5a4636, 0.5, 12, 6, new THREE.Vector3(0, -6, 2), target);
 
     const pmrem = new THREE.PMREMGenerator(renderer);
     const rt = pmrem.fromScene(envScene, 0.02);
@@ -54,12 +59,18 @@ export function createStudioEnvironment(renderer) {
     return rt;
 }
 
+// Broadcast portrait setup (directions towards the lights, subject space).
+const KEY_COLOR = 0xfff6ee;     // ~5300 K, close to the white balance
+const FILL_COLOR = 0xe4ecff;    // ~7000 K
+const KEY_DIR = new THREE.Vector3(-0.53, 0.5, 0.68).normalize();
+const FILL_DIR = new THREE.Vector3(0.78, 0.08, 0.62).normalize();
+
 export function createStudioLights(scene) {
     const group = new THREE.Group();
     group.name = 'studio-lights';
 
-    const key = new THREE.DirectionalLight(0xfff1e0, 2.7);
-    key.position.set(-1.25, 0.95, 1.6);
+    const key = new THREE.DirectionalLight(KEY_COLOR, 2.8);
+    key.position.copy(KEY_DIR).multiplyScalar(2.3).add(new THREE.Vector3(0, 0, 0.02));
     key.target.position.set(0, 0, 0.02);
     key.castShadow = true;
     key.shadow.mapSize.set(2048, 2048);
@@ -69,21 +80,23 @@ export function createStudioLights(scene) {
     key.shadow.camera.bottom = -0.42;
     key.shadow.camera.near = 1.2;
     key.shadow.camera.far = 3.6;
-    key.shadow.bias = -0.00025;
+    key.shadow.bias = -0.0002;
     key.shadow.normalBias = 0.0012;
-    key.shadow.radius = 7;
+    // Large softbox: wide penumbra.
+    key.shadow.radius = 9;
     key.shadow.blurSamples = 16;
     group.add(key, key.target);
 
-    const fill = new THREE.DirectionalLight(0xdfe7ff, 0.45);
-    fill.position.set(1.6, 0.3, 1.4);
+    const fill = new THREE.DirectionalLight(FILL_COLOR, 0.22);
+    fill.position.copy(FILL_DIR).multiplyScalar(2.0);
     group.add(fill);
 
-    const rimL = new THREE.DirectionalLight(0xffe6c8, 2.1);
-    rimL.position.set(-1.2, 0.9, -1.6);
+    // Rim / hair lights: separate head and shoulders from the backdrop.
+    const rimL = new THREE.DirectionalLight(0xfff1e2, 2.2);
+    rimL.position.set(-1.1, 1.1, -1.5);
     group.add(rimL);
-    const rimR = new THREE.DirectionalLight(0xd8e4ff, 1.6);
-    rimR.position.set(1.3, 0.7, -1.5);
+    const rimR = new THREE.DirectionalLight(0xe6eeff, 1.7);
+    rimR.position.set(1.25, 0.9, -1.4);
     group.add(rimR);
 
     scene.add(group);

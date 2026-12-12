@@ -10,22 +10,23 @@
 import * as THREE from 'three';
 import { loadHeadAsset, ARKIT_NAMES, assetTargetsForArkit } from './head_asset.js';
 import { createDeformUniforms, createHeadDepthMaterial } from './shader_lib.js';
-import { createSkinMaterial } from './skin_material.js';
+import { createSkinMaterial, applySkinPersona } from './skin_material.js';
 import {
     createEyeUniforms, createInnerEyeMaterial, createCorneaMaterial, createTearLineMaterial,
     createEyeOcclusionMaterial, createLashMaterial, createTeethMaterial, createMouthMaterial
 } from './eye_mouth_materials.js';
 import { derivePersona } from './persona.js';
 import { sculptIdentity } from './sculpt.js';
-import { createHairUniforms, createHairMaterial, buildHeadContext, buildScalpHair, buildBrows, buildFacialHair, createFaceGuard } from './hair.js';
+import { HairSystem } from './hair.js';
 import { buildWardrobe, buildGlasses, buildEarrings, measureNeck } from './wardrobe.js';
 import { createStudioEnvironment, createStudioLights, createBackdrop, fitBackdrop } from './studio.js';
 import { BroadcastPost } from './post.js';
 import { IdleFaceDriver } from './idle_driver.js';
 
 const ASSET_BASE = (import.meta.env?.BASE_URL || '/') + 'legacy/face_assets/';
-const MAX_DPR = 1.5;
-const MIN_SCALE = 0.55;
+const MAX_DPR = 2;
+const MAX_PIXELS = 2.6e6;
+const MIN_SCALE = 0.6;
 
 function loadTexture(loader, url, { srgb = false, repeat = false } = {}) {
     return new Promise((resolve, reject) => {
@@ -93,21 +94,22 @@ export class HeadRenderer {
 
         const loader = new THREE.TextureLoader();
         const signal = this._abort.signal;
-        const [asset, skinMaps, skinMaps2, skinNormal, skinMicro, backdropTex] = await Promise.all([
+        const [asset, skinMaps, skinMaps2, skinNormal, skinMicro, backdropTex, skinMaps3] = await Promise.all([
             loadHeadAsset(ASSET_BASE, signal),
             loadTexture(loader, ASSET_BASE + 'skin_maps.png'),
             loadTexture(loader, ASSET_BASE + 'skin_maps2.png'),
             loadTexture(loader, ASSET_BASE + 'skin_normal.png'),
             loadTexture(loader, ASSET_BASE + 'skin_micro.png', { repeat: true }),
-            loadTexture(loader, ASSET_BASE + 'backdrop.jpg', { srgb: true })
+            loadTexture(loader, ASSET_BASE + 'backdrop.jpg', { srgb: true }),
+            loadTexture(loader, ASSET_BASE + 'skin_maps3.png')
         ]);
         if (this.disposed) {
-            [skinMaps, skinMaps2, skinNormal, skinMicro, backdropTex].forEach(t => t.dispose());
+            [skinMaps, skinMaps2, skinMaps3, skinNormal, skinMicro, backdropTex].forEach(t => t.dispose());
             renderer.dispose();
             return;
         }
         this.asset = asset;
-        this.textures = { skinMaps, skinMaps2, skinNormal, skinMicro, backdrop: backdropTex };
+        this.textures = { skinMaps, skinMaps2, skinMaps3, skinNormal, skinMicro, backdrop: backdropTex };
 
         this._buildScene();
         this._createDriver();
@@ -131,7 +133,7 @@ export class HeadRenderer {
         this.camera = new THREE.PerspectiveCamera(16, 16 / 9, 0.3, 12);
         this.envTarget = createStudioEnvironment(this.renderer);
         scene.environment = this.envTarget.texture;
-        scene.environmentIntensity = 0.6;
+        scene.environmentIntensity = 0.5;
         this.lights = createStudioLights(scene);
         this.backdrop = createBackdrop(this.textures.backdrop);
         scene.add(this.backdrop);
@@ -187,16 +189,9 @@ export class HeadRenderer {
         }));
         this.influences = new Float32Array(asset.expressionNames.length);
 
-        this.hairUniforms = createHairUniforms();
-        this.browUniforms = createHairUniforms();
-        this.beardUniforms = createHairUniforms();
-        this.browUniforms.uHairWidth.value = 0.00024;
-        this.browUniforms.uSpecStrength.value = 0.25;
-        this.beardUniforms.uHairWidth.value = 0.00042;
-        this.beardUniforms.uSpecStrength.value = 0.14;
-        this.hairMats = createHairMaterial(this.deformUniforms, this.hairUniforms, 'hair');
-        this.browMats = createHairMaterial(this.deformUniforms, this.browUniforms, 'brow');
-        this.beardMats = createHairMaterial(this.deformUniforms, this.beardUniforms, 'beard');
+        // Grooms (scalp hair, cap, brows, lashes, beard); facial grooms read
+        // this.influences every frame to follow the expression.
+        this.hair = new HairSystem(this.deformUniforms, this.influences);
 
         this.morphSource = null;   // dense per-expression source deltas, built lazily
         this.speakerObjects = [];
@@ -237,9 +232,38 @@ export class HeadRenderer {
             this._applyPersona(persona);
             return;
         }
-        // Broadcast-style cut: dip to black, rebuild, fade back in.
+        // Broadcast-style dissolve: freeze the last frame, rebuild, cross-fade.
+        if (this._dissolveTo(persona)) return;
         this._pendingPersona = persona;
         this.fadeTarget = 0;
+    }
+
+    _dissolveTo(persona) {
+        if (!this.canvas || !this.canvas.width || !this._visible || !this._inView || this.paused || this._contextLost) return false;
+        try {
+            // Render now so the drawing buffer is valid within this task.
+            this.renderFrame(0);
+            const snap = document.createElement('canvas');
+            snap.width = this.canvas.width;
+            snap.height = this.canvas.height;
+            snap.className = 'seimas-head3d-dissolve';
+            snap.setAttribute('aria-hidden', 'true');
+            Object.assign(snap.style, {
+                position: 'absolute', inset: '0', width: '100%', height: '100%',
+                pointerEvents: 'none', opacity: '1', transition: 'opacity 450ms cubic-bezier(0.4, 0, 0.2, 1)'
+            });
+            snap.getContext('2d').drawImage(this.canvas, 0, 0);
+            if (this._dissolveEl && this._dissolveEl.parentNode) this._dissolveEl.parentNode.removeChild(this._dissolveEl);
+            this._dissolveEl = snap;
+            this.container.appendChild(snap);
+            this._applyPersona(persona);
+            this.renderFrame(0);
+            requestAnimationFrame(() => requestAnimationFrame(() => { snap.style.opacity = '0'; }));
+            setTimeout(() => { if (snap.parentNode) snap.parentNode.removeChild(snap); }, 800);
+            return true;
+        } catch (error) {
+            return false;
+        }
     }
 
     _ensureMorphSource() {
@@ -276,34 +300,8 @@ export class HeadRenderer {
 
         // Skin / eye / mouth parameters.
         const s = this.skinUniforms;
-        const sk = persona.skin;
-        // Pull the tone ~18% towards its luminance: the warm key and the
-        // subsurface wrap already add saturation.
-        const lum = sk.base[0] * 0.2126 + sk.base[1] * 0.7152 + sk.base[2] * 0.0722;
-        const desat = c => (c + (lum - c) * 0.18) * 0.77;
-        s.uSkinBase.value.setRGB(desat(sk.base[0]), desat(sk.base[1]), desat(sk.base[2]) * 1.01);
-        s.uSkinRed.value.setRGB(sk.base[0] * 1.02, sk.base[1] * 0.62, sk.base[2] * 0.6);
-        s.uRedness.value = sk.redness;
-        s.uMottle.value = sk.mottle;
-        s.uPeri.value = sk.peri;
-        s.uMakeup.value = sk.makeup;
-        s.uLipColor.value.setRGB(sk.lip[0], sk.lip[1], sk.lip[2]);
-        s.uLipStrength.value = persona.female ? 0.8 : 0.6;
-        s.uAge.value = Math.min(1, 0.15 + persona.ageT * 0.95);
-        const hair = persona.hair;
-        const hairRgb = new THREE.Color(hair.color[0], hair.color[1], hair.color[2]);
-        const greyRgb = new THREE.Color(hair.greyColor[0], hair.greyColor[1], hair.greyColor[2]);
-        const scalpTone = hairRgb.clone().lerp(greyRgb, hair.grey * 0.85);
-        s.uHairColor.value.copy(scalpTone);
-        s.uBrowColor.value.setRGB(persona.brows.color[0], persona.brows.color[1], persona.brows.color[2]);
-        s.uBrowThreshold.value = 0.62 - persona.brows.thickness * 0.2;
-        s.uBrowDensity.value = 0.55 + persona.brows.density * 0.3;
-        const fh = persona.facialHair;
-        s.uBeardDensity.value = fh.style === 'none' ? (persona.female ? 0 : 0.18) : fh.style === 'stubble' ? 0.55 + fh.density * 0.35 : 0.75;
-        s.uBeardThreshold.value = fh.style === 'mustache' || fh.style === 'goatee' ? 0.55 : 0.32;
-        const style = hair.style;
-        s.uScalpCoverage.value = style === 'bald' ? 0.08 : style === 'bald_fringe' ? 0.45 : style === 'buzz' ? 0.85 : 0.9;
-        s.uScalpThreshold.value = 0.5 + hair.recession * 0.25;
+        applySkinPersona(s, persona);
+        // Hair-related skin layers (scalp, brow, beard shadow) are set by the HairSystem.
 
         const e = this.eyeUniforms;
         e.uIrisInner.value.setRGB(...persona.eyes.inner);
@@ -314,47 +312,27 @@ export class HeadRenderer {
         this.mouthUniforms.uTeethColor.value.setRGB(...persona.teeth);
         this.lashUniforms.uLashDensity.value = persona.female ? 1.15 : 0.9;
 
-        for (const u of [this.hairUniforms, this.beardUniforms]) {
-            u.uHairColor.value.copy(hairRgb);
-            u.uHairGrey.value.copy(greyRgb);
-            u.uGreyAmount.value = hair.grey;
-        }
-        this.beardUniforms.uGreyAmount.value = Math.min(0.8, hair.grey * 0.8 + 0.05);   // salt and pepper
-        this.beardUniforms.uHairGrey.value.copy(greyRgb).multiplyScalar(0.72);
-        this.browUniforms.uHairColor.value.setRGB(...persona.brows.color);
-        this.browUniforms.uHairGrey.value.copy(greyRgb);
-        this.browUniforms.uGreyAmount.value = hair.grey * 0.3;
-        this.hairUniforms.uSpecShift.value = 0.06 + hair.curl * 0.05;
-        // Long styles: wider ribbons so the hanging mass reads as dense hair.
-        const longStyle = ['bob', 'shoulder', 'long', 'ponytail'].includes(hair.style);
-        this.hairUniforms.uHairWidth.value = longStyle ? 0.00078 : 0.0005;
-
         // Clothing first: hair collides with it.
         const neck = measureNeck(baked, ranges.head_neck[1]);
-        const wardrobe = buildWardrobe(persona, neck, this.deformUniforms);
+        const wardrobe = buildWardrobe(persona, neck, this.deformUniforms, { skinColor: s.uSkinBase ? s.uSkinBase.value : null });
+        this.wardrobe = wardrobe;
         this.scene.add(wardrobe.group);
         this.speakerObjects.push({ group: wardrobe.group, dispose: wardrobe.dispose });
         this.torso = wardrobe.torso;
 
-        const ctx = buildHeadContext(asset, baked, bakedNormals);
-        const morphSource = this._ensureMorphSource();
-        const quality = this.quality;
-        const addHair = (geometry, mats, name) => {
-            if (!geometry) return;
-            const mesh = new THREE.Mesh(geometry, mats.material);
-            mesh.name = name;
-            mesh.customDepthMaterial = mats.depth;
-            mesh.castShadow = true;
-            mesh.receiveShadow = true;
-            mesh.frustumCulled = false;
-            if (geometry.morphAttributes.position) mesh.updateMorphTargets();
+        const groom = this.hair.build(asset, baked, bakedNormals, persona, {
+            quality: this.quality,
+            torso: wardrobe.torso,
+            headInfo: this.headInfo,
+            skinUniforms: s,
+            lashStripMaterial: this.headMaterials.lashes
+        });
+        for (const mesh of groom.meshes) {
             this.scene.add(mesh);
             this.speakerObjects.push({ mesh });
-            return mesh;
-        };
-        this.scalpMesh = addHair(buildScalpHair(ctx, persona, quality, p => wardrobe.torso.collide(p), createFaceGuard(this.headInfo)), this.hairMats, 'hair');
-        this.browMesh = addHair(buildBrows(ctx, persona, morphSource, quality), this.browMats, 'brows');
-        this.beardMesh = addHair(buildFacialHair(ctx, persona, morphSource, quality), this.beardMats, 'beard');
+        }
+        this.speakerObjects.push({ dispose: groom.dispose });
+        this.lastHairMs = groom.ms;
 
         const glasses = buildGlasses(persona, this.headInfo, this.deformUniforms);
         if (glasses) {
@@ -382,17 +360,21 @@ export class HeadRenderer {
             return c.multiplyScalar(1 / (b - a));
         };
         const eyeCentres = [centre(ir0[0], ir0[1]), centre(ir1[0], ir1[1])];
+        // Optical axis: from the eyeball centre through the centre of the flat
+        // iris disc (all iris vertices within 1.2 mm of the frontmost one).
         const axes = eyeCentres.map((c, k) => {
             const [a, b] = k === 0 ? ir0 : ir1;
-            let best = -Infinity;
-            const axis = new THREE.Vector3();
+            let maxZ = -Infinity;
+            for (let i = a; i < b; i++) maxZ = Math.max(maxZ, baked[i * 3 + 2]);
+            const disc = new THREE.Vector3();
+            let n = 0;
             for (let i = a; i < b; i++) {
-                if (baked[i * 3 + 2] > best) {
-                    best = baked[i * 3 + 2];
-                    axis.set(baked[i * 3] - c.x, baked[i * 3 + 1] - c.y, baked[i * 3 + 2] - c.z);
+                if (baked[i * 3 + 2] > maxZ - 0.0012) {
+                    disc.x += baked[i * 3]; disc.y += baked[i * 3 + 1]; disc.z += baked[i * 3 + 2];
+                    n++;
                 }
             }
-            return axis.normalize();
+            return disc.multiplyScalar(1 / Math.max(1, n)).sub(c).normalize();
         });
         this.deformUniforms.uEyeCenter.value[0].copy(eyeCentres[0]);
         this.deformUniforms.uEyeCenter.value[1].copy(eyeCentres[1]);
@@ -428,7 +410,9 @@ export class HeadRenderer {
             templeHalfWidth: Math.max(0.06, templeHalfWidth),
             earTopY,
             earZ: 0.0,
-            earlobes: earlobes.length === 2 ? earlobes : null
+            earlobes: earlobes.length === 2 ? earlobes : null,
+            baked,
+            skinEnd
         };
         this.focusPoint = eyeCentres[0].clone().add(eyeCentres[1]).multiplyScalar(0.5);
     }
@@ -437,26 +421,37 @@ export class HeadRenderer {
         const cam = this.camera;
         const aspect = this.width / Math.max(1, this.height);
         cam.aspect = aspect;
-        // 85 mm portrait lens on full frame (16 deg vertical); in narrow
-        // containers widen to keep the shoulders in frame.
-        const vfov = aspect < 1.1 ? 16 * Math.min(1.5, 1.1 / aspect) : 16;
+        // Broadcast medium close-up on an ~85 mm lens (16 deg vertical on full
+        // frame). The lens stays constant; the operator dollies back for
+        // narrow frames so the shoulders still fit, keeping perspective.
+        const vfov = 16;
         cam.fov = vfov;
-        // Frame from just above the head to mid chest; head sits in the upper part
-        // of the frame (the broadcast overlay occupies the lower third).
-        const top = this.framing ? this.framing.top : 0.19;
-        const bottom = this.framing ? this.framing.bottom : -0.34;
+        const eyeY = this.focusPoint ? this.focusPoint.y : 0.036;
+        let top, bottom;
+        if (this.framing) {
+            top = this.framing.top;
+            bottom = this.framing.bottom;
+        } else {
+            // Frame height (m): ~0.53 in wide frames (crown to mid chest); tall
+            // frames dolly back to keep ~0.44 m of shoulders. Eyes sit on the
+            // upper-third line; tall frames keep the extra room below the chin
+            // for the lower-third graphics.
+            const height = THREE.MathUtils.clamp(Math.max(0.53, 0.44 / aspect), 0.53, 0.74);
+            top = eyeY + 0.163 + (height - 0.53) * 0.1;
+            bottom = top - height;
+        }
         const height = top - bottom;
         const dist = height / (2 * Math.tan(THREE.MathUtils.degToRad(vfov / 2)));
         const centreY = (top + bottom) / 2;
         const orbit = this.framing && this.framing.orbit ? THREE.MathUtils.degToRad(this.framing.orbit) : 0;
-        cam.position.set(Math.sin(orbit) * (dist + 0.02), 0.035, Math.cos(orbit) * (dist + 0.02));
-        const lookY = centreY + (cam.position.y - centreY) * 0.0;
-        cam.lookAt(0, lookY, 0.02);
+        // Lens at eye height, aimed at the frame centre (a slight downward tilt).
+        cam.position.set(Math.sin(orbit) * (dist + 0.02), eyeY + 0.004, Math.cos(orbit) * (dist + 0.02));
+        cam.lookAt(0, centreY, 0.02);
         cam.near = Math.max(0.1, dist - 1.0);
         cam.far = dist + 6;
         cam.updateProjectionMatrix();
         this.cameraBase = cam.position.clone();
-        this.cameraTarget = new THREE.Vector3(0, lookY, 0.02);
+        this.cameraTarget = new THREE.Vector3(0, centreY, 0.02);
         fitBackdrop(this.backdrop, cam, dist + 3.5, this.textures.backdrop.image ? this.textures.backdrop.image.width / this.textures.backdrop.image.height : 16 / 9);
     }
 
@@ -539,7 +534,10 @@ export class HeadRenderer {
         this.width = Math.max(64, Math.floor(rect.width));
         this.height = Math.max(64, Math.floor(rect.height));
         if (this._scale === undefined) this._scale = 1;
-        const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR) * this._scale;
+        // Device pixel ratio (capped), limited to a pixel budget for large stages.
+        let dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+        const budget = MAX_PIXELS / Math.max(1, this.width * this.height);
+        dpr = Math.max(1, Math.min(dpr, Math.sqrt(budget))) * this._scale;
         this.renderer.setPixelRatio(dpr);
         this.renderer.setSize(this.width, this.height, false);
         const w = Math.max(1, Math.round(this.width * dpr));
@@ -581,7 +579,7 @@ export class HeadRenderer {
         const bs = frame.blendshapes || {};
         const jawScale = 0.9;
         // Slight resting upper-lid droop: the source rig's neutral eyes are wide open.
-        const lidRest = 0.14;
+        const lidRest = 0.16;
         for (const entry of this.morphMap) {
             let w = +bs[entry.name] || 0;
             if (entry.name === 'jawOpen' || entry.name === 'mouthClose') w *= jawScale;
@@ -599,7 +597,10 @@ export class HeadRenderer {
         this.deformUniforms.uHeadOffset.value.set(+head.x || 0, +head.y || 0, +head.z || 0);
         // Eye rotation from gaze (eye-in-head); eyeLook* morphs only shape the lids.
         const gaze = frame.gaze || {};
-        const conv = 0.035;   // slight convergence towards the camera
+        // Converge on the camera: each eye turns by atan(half IPD / distance).
+        const camDist = this.cameraBase ? Math.max(0.5, this.cameraBase.z) : 2;
+        const halfIpd = this.headInfo ? Math.abs(this.headInfo.eyeCentres[0].x) : 0.031;
+        const conv = Math.atan2(halfIpd, camDist);
         for (let k = 0; k < 2; k++) {
             const yaw = (+gaze.yaw || 0) + (k === 0 ? -conv : conv);
             const pitch = +gaze.pitch || 0;
@@ -632,6 +633,7 @@ export class HeadRenderer {
         }
         this.lastFrame = frame;
         this._applyFrame(frame);
+        if (this.wardrobe && this.wardrobe.update) this.wardrobe.update(frame, this.clock);
         this.deformUniforms.uTime.value = this.clock;
         // Very slow camera drift (operator on a fluid head).
         const t = this.clock;
@@ -672,7 +674,7 @@ export class HeadRenderer {
             this.headGeometry.dispose();
             const mats = new Set();
             Object.values(this.headMaterials).forEach(m => mats.add(m));
-            [this.hairMats, this.browMats, this.beardMats].forEach(m => { mats.add(m.material); mats.add(m.depth); });
+            this.hair.dispose();
             mats.add(this.headMesh.customDepthMaterial);
             mats.add(this._hiddenMaterial);
             mats.add(this.backdrop.material);

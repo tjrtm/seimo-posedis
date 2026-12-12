@@ -29,6 +29,17 @@ function storedLanguage() {
     }
 }
 
+const COPY = {
+    lt: {
+        loading: 'Ruošiamas transliacijos vaizdas…',
+        fallback: 'Supaprastintas 2D vaizdas: 3D grafika šiame įrenginyje nepasiekiama.'
+    },
+    en: {
+        loading: 'Preparing the broadcast picture…',
+        fallback: 'Simplified 2D view: 3D graphics are unavailable on this device.'
+    }
+};
+
 function hasWebGL2() {
     try {
         return Boolean(document.createElement('canvas').getContext('webgl2'));
@@ -50,8 +61,35 @@ class SeimasTalkingHead {
         if (window.__SEIMAS_FORCE_2D_FACE__ || !hasWebGL2()) {
             this._useFallback(new Error('WebGL2 unavailable'));
         } else {
+            this._showLoading();
             this.ready = this._load3d();
         }
+    }
+
+    // Placeholder shown while the 3D chunk and assets load; the renderer
+    // clears the container when its canvas is attached.
+    _showLoading() {
+        const el = document.createElement('div');
+        el.className = 'seimas-head-loading';
+        el.setAttribute('role', 'status');
+        el.innerHTML = '<div class="seimas-head-loading__silhouette"></div><div class="seimas-head-loading__bar"><i></i></div><span></span>';
+        el.querySelector('span').textContent = COPY[this.state.language].loading;
+        this.loadingEl = el;
+        this.container.appendChild(el);
+    }
+
+    _clearLoading() {
+        if (this.loadingEl && this.loadingEl.parentNode) this.loadingEl.parentNode.removeChild(this.loadingEl);
+        this.loadingEl = null;
+    }
+
+    _showFallbackNote() {
+        const note = document.createElement('div');
+        note.className = 'seimas-head-note';
+        note.textContent = COPY[this.state.language].fallback;
+        this.container.appendChild(note);
+        setTimeout(() => note.classList.add('is-hidden'), 7000);
+        setTimeout(() => { if (note.parentNode) note.parentNode.removeChild(note); }, 7800);
     }
 
     async _load3d() {
@@ -72,6 +110,7 @@ class SeimasTalkingHead {
                 renderer.destroy();
                 return;
             }
+            this._clearLoading();
             this.impl = renderer;
             this.kind = '3d';
             this._replay({ speaker: false });
@@ -92,6 +131,7 @@ class SeimasTalkingHead {
         if (previous) {
             try { previous.destroy(); } catch (e) { /* ignore */ }
         }
+        this._clearLoading();
         this.container.innerHTML = '';
         const candidates = [window.RealisticFace, window.AnimatedFace].filter(c => typeof c === 'function');
         for (const Face of candidates) {
@@ -107,7 +147,10 @@ class SeimasTalkingHead {
             this.kind = 'none';
             return;
         }
-        if (error) console.info('Seimas talking head: using 2D fallback (' + (error.message || error) + ').');
+        if (error) {
+            console.info('Seimas talking head: using 2D fallback (' + (error.message || error) + ').');
+            if (!window.__SEIMAS_FORCE_2D_FACE__) this._showFallbackNote();
+        }
         // An audio element already bound to the engine's Web Audio graph cannot be
         // rebound by the 2D face (one MediaElementSource per element), so only
         // replay speaker and rate after a mid-session switch.
@@ -161,6 +204,8 @@ class SeimasTalkingHead {
 
     setLanguage(language) {
         this.state.language = language === 'en' ? 'en' : 'lt';
+        const label = this.loadingEl && this.loadingEl.querySelector('span');
+        if (label) label.textContent = COPY[this.state.language].loading;
         this._call('setLanguage', this.state.language);
     }
 
@@ -172,6 +217,7 @@ class SeimasTalkingHead {
     destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
+        this._clearLoading();
         this._call('destroy');
         this.impl = null;
     }

@@ -17,6 +17,65 @@ function smoothstep(a, b, x) {
     return t * t * (3 - 2 * t);
 }
 
+
+// Signed distance (xy plane) to a polyline; positive on the lateral side
+// (away from the midline). Returns [distance, signedLateral].
+function foldDistance(x, y, pts) {
+    let best = Infinity;
+    let side = 0;
+    for (let k = 0; k < pts.length - 1; k++) {
+        const [ax, ay] = pts[k];
+        const [bx, by] = pts[k + 1];
+        const ex = bx - ax, ey = by - ay;
+        const t = Math.max(0, Math.min(1, ((x - ax) * ex + (y - ay) * ey) / (ex * ex + ey * ey)));
+        const px = ax + ex * t, py = ay + ey * t;
+        const d = Math.hypot(x - px, y - py);
+        if (d < best) {
+            best = d;
+            side = Math.sign(x - px) * Math.sign(ax || 1);
+        }
+    }
+    return [best, side];
+}
+
+// Nasolabial and marionette fold paths (metres, right side; mirrored).
+const NASOLABIAL = [[0.0175, -0.0045], [0.0235, -0.016], [0.0285, -0.03], [0.031, -0.044]];
+const MARIONETTE = [[0.0265, -0.038], [0.0275, -0.05], [0.0285, -0.063]];
+
+/**
+ * Age-related soft-tissue changes (displacement in metres along the normal
+ * or straight down): deeper nasolabial/marionette folds with the cheek mass
+ * sliding over them, lower-lid bags with a tear trough, upper-lid hooding and
+ * lateral brow descent, temple and sub-malar hollowing, thinner lips.
+ */
+function ageDisplacement(x, y, z, age) {
+    if (age <= 0.01 || z < 0.04) return [0, 0];
+    const ax = Math.abs(x);
+    let normal = 0;
+    let down = 0;
+    const [dn, sn] = foldDistance(ax, y, NASOLABIAL);
+    const front = smoothstep(0.075, 0.095, z);
+    normal -= 0.0016 * age * Math.exp(-(dn * dn) / (2 * 0.0018 * 0.0018)) * front;
+    if (sn > 0) normal += 0.0024 * age * Math.exp(-((dn - 0.0055) ** 2) / (2 * 0.0045 * 0.0045)) * front;
+    const [dm, sm] = foldDistance(ax, y, MARIONETTE);
+    normal -= 0.0011 * age * Math.exp(-(dm * dm) / (2 * 0.0018 * 0.0018)) * front;
+    if (sm > 0) normal += 0.0012 * age * Math.exp(-((dm - 0.005) ** 2) / (2 * 0.005 * 0.005)) * front;
+    // Lower-lid bag and tear trough below it.
+    normal += 0.0012 * age * gauss3(ax, y, z, 0.03, 0.0245, 0.092, 0.0055);
+    normal -= 0.0009 * age * gauss3(ax, y, z, 0.026, 0.0175, 0.095, 0.004);
+    // Upper-lid hooding / lateral brow ptosis.
+    down += 0.0017 * age * gauss3(ax, y, z, 0.037, 0.047, 0.09, 0.008);
+    normal += 0.0006 * age * gauss3(ax, y, z, 0.035, 0.044, 0.09, 0.006);
+    // Temple and sub-malar hollowing.
+    normal -= 0.0014 * age * gauss3(ax, y, z, 0.058, 0.045, 0.06, 0.012);
+    normal -= 0.0011 * age * gauss3(ax, y, z, 0.043, -0.012, 0.085, 0.009);
+    // Thinner lips (vermilion recedes a little).
+    normal -= 0.0006 * age * gauss3(ax, y, z, 0.0, -0.033, 0.112, 0.008);
+    // Jowl descent along the jawline.
+    down += 0.0022 * age * gauss3(ax, y, z, 0.045, -0.06, 0.075, 0.014);
+    return [normal, down];
+}
+
 export function sculptIdentity(positions, normals, ranges, persona) {
     const b = persona.build;
     const female = persona.female;
@@ -38,12 +97,18 @@ export function sculptIdentity(positions, normals, ranges, persona) {
             full += 0.9 * (gauss3(x, y, z, 0.052, -0.06, 0.07, 0.022) + gauss3(x, y, z, -0.052, -0.06, 0.07, 0.022));
             full += 1.3 * gauss3(x, y, z, 0, -0.095, 0.06, 0.028);
             full += 0.5 * smoothstep(-0.09, -0.13, y);
-            const push = (b.fullness - 0.3) * 0.0045 * full;
+            const push = (b.fullness - 0.4) * 0.0036 * full;
             x += nx * push; y += ny * push; z += nz * push;
             // Age sag: jowls and under-chin drop a little.
             const sag = age * 0.0025 * (gauss3(x, y, z, 0.048, -0.06, 0.075, 0.02) + gauss3(x, y, z, -0.048, -0.06, 0.075, 0.02)
                 + 0.8 * gauss3(x, y, z, 0, -0.09, 0.07, 0.02));
             y -= sag;
+            // Soft-tissue ageing (folds, bags, hollows) on the face only.
+            if (i < ranges.face[1]) {
+                const ageAmt = Math.max(0, (age - 0.15) / 0.85);
+                const [an, ad] = ageDisplacement(x, y, z, ageAmt);
+                x += nx * an; y += ny * an - ad; z += nz * an;
+            }
             // Brow ridge prominence (dimorphism).
             const ridge = gauss3(x, y, z, 0.028, 0.058, 0.1, 0.016) + gauss3(x, y, z, -0.028, 0.058, 0.1, 0.016)
                 + 0.8 * gauss3(x, y, z, 0, 0.055, 0.108, 0.014);

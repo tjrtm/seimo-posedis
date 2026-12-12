@@ -1,30 +1,111 @@
-// Physically based skin for the synthetic head.
+// Physically motivated skin for the synthetic head.
 //
 // MeshPhysicalMaterial + shader patches:
-//  * albedo synthesised from procedural masks (melanin, haemoglobin, lips,
-//    brows, beard shadow, scalp hair, periorbital tone, mottling) and
-//    per-speaker uniforms;
-//  * macro normal (creases) + age wrinkles from a height channel + tiling
-//    pore/micro-relief normal;
-//  * dual specular lobe (base + clearcoat) and peach-fuzz sheen;
-//  * subsurface approximation: per-channel wrapped diffuse that uses a
-//    smoothed (pre-detail) normal for the red channel, softening the
-//    terminator the way light diffusing through skin does;
-//  * baked vertex ambient occlusion + mouth/eye socket interior darkening.
+//  * albedo from a two-layer chromophore model: per-speaker melanin,
+//    haemoglobin (oxygenated / venous) and carotene concentrations, modulated
+//    by baked maps (sun-exposed planes, flushing zones, periorbital venous
+//    tint, freckles/lentigines, mottling) – no flat colour tinting;
+//  * pre-integrated subsurface scattering: a diffusion-profile LUT indexed by
+//    N.L and baked surface curvature, evaluated per colour channel with
+//    progressively more detailed normals (red scatters furthest), plus a
+//    red-shifted shadow penumbra;
+//  * dual-lobe GGX specular (Fresnel F0 = 0.028) with the lobes widened for
+//    the size of the studio softboxes, regional roughness (oily T-zone, moist
+//    lips) and tiling pore micro-normals that break up the highlights;
+//  * thin-tissue transmission (ears, nostrils, eyelids) for back/rim light;
+//  * texture-space ray-traced ambient occlusion with a scattering tint, used
+//    for diffuse and specular occlusion (eye sockets, nostrils, lip corners).
 import * as THREE from 'three';
 import { patchHeadMaterial } from './shader_lib.js';
+
+// --------------------------------------------------------------- LUT ----
+// Sum-of-Gaussians skin diffusion profile (variance mm^2, RGB weights).
+const SKIN_PROFILE = [
+    [0.0064, [0.233, 0.455, 0.649]],
+    [0.0484, [0.100, 0.336, 0.344]],
+    [0.187, [0.118, 0.198, 0.0]],
+    [0.567, [0.113, 0.007, 0.007]],
+    [1.99, [0.358, 0.004, 0.0]],
+    [7.41, [0.078, 0.0, 0.0]]
+];
+// Curvature axis of the LUT spans 0 .. CURV_MAX (1/mm); must match the bake.
+const CURV_MAX = 0.5;
+let skinLutCache = null;
+
+/** Pre-integrated skin diffuse LUT: x = N.L * 0.5 + 0.5, y = curvature. */
+export function createSkinLut() {
+    if (skinLutCache) return skinLutCache;
+    const W = 96, H = 48, S = 160;
+    const data = new Uint8Array(W * H * 4);
+    const prof = new Float32Array(S * 3);
+    const xs = new Float32Array(S);
+    for (let j = 0; j < H; j++) {
+        const c = (j + 0.5) / H;
+        const k = Math.max(1e-4, c * CURV_MAX);
+        const r = 1 / k;                                   // mm
+        const sMax = Math.min(Math.PI * r, 9);
+        // Profile weight per arc sample (independent of N.L).
+        const den = [0, 0, 0];
+        for (let s = 0; s < S; s++) {
+            const arc = ((s + 0.5) / S * 2 - 1) * sMax;
+            const x = arc / r;
+            const d = 2 * r * Math.sin(Math.abs(x) / 2);
+            xs[s] = x;
+            for (let ch = 0; ch < 3; ch++) prof[s * 3 + ch] = 0;
+            for (const [v, w] of SKIN_PROFILE) {
+                const g = Math.exp(-d * d / (2 * v)) / (2 * Math.PI * v);
+                for (let ch = 0; ch < 3; ch++) prof[s * 3 + ch] += w[ch] * g;
+            }
+            for (let ch = 0; ch < 3; ch++) den[ch] += prof[s * 3 + ch];
+        }
+        for (let i = 0; i < W; i++) {
+            const nl = ((i + 0.5) / W) * 2 - 1;
+            const theta = Math.acos(Math.max(-1, Math.min(1, nl)));
+            const num = [0, 0, 0];
+            for (let s = 0; s < S; s++) {
+                const lit = Math.max(0, Math.cos(theta + xs[s]));
+                if (lit === 0) continue;
+                num[0] += prof[s * 3] * lit;
+                num[1] += prof[s * 3 + 1] * lit;
+                num[2] += prof[s * 3 + 2] * lit;
+            }
+            const o = (j * W + i) * 4;
+            for (let ch = 0; ch < 3; ch++) {
+                const val = den[ch] > 0 ? num[ch] / den[ch] : Math.max(0, nl);
+                // Stored with a 1/2.2 curve for precision near the terminator.
+                data[o + ch] = Math.round(Math.pow(Math.min(1, val), 1 / 2.2) * 255);
+            }
+            data[o + 3] = 255;
+        }
+    }
+    const tex = new THREE.DataTexture(data, W, H, THREE.RGBAFormat, THREE.UnsignedByteType);
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.magFilter = THREE.LinearFilter;
+    tex.minFilter = THREE.LinearFilter;
+    tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.generateMipmaps = false;
+    tex.needsUpdate = true;
+    skinLutCache = tex;
+    return tex;
+}
 
 export function createSkinUniforms(textures) {
     return {
         tSkinMaps: { value: textures.skinMaps },
         tSkinMaps2: { value: textures.skinMaps2 },
+        tSkinMaps3: { value: textures.skinMaps3 },
         tSkinNormal: { value: textures.skinNormal },
         tSkinMicro: { value: textures.skinMicro },
-        uSkinBase: { value: new THREE.Color(0.62, 0.42, 0.33) },
-        uSkinRed: { value: new THREE.Color(0.62, 0.22, 0.2) },
+        tSkinLut: { value: createSkinLut() },
+        // Chromophore concentrations (relative units, see applySkinPersona).
+        uMelanin: { value: 0.7 },
+        uHemoglobin: { value: 0.28 },
+        uCarotene: { value: 0.1 },
         uRedness: { value: 0.5 },
+        uSpotAmount: { value: 0.2 },
+        uSpotOffset: { value: new THREE.Vector2(0, 0) },
         uLipColor: { value: new THREE.Color(0.5, 0.2, 0.19) },
-        uLipStrength: { value: 0.75 },
+        uLipStrength: { value: 0.0 },
         uHairColor: { value: new THREE.Color(0.06, 0.045, 0.03) },
         uBrowColor: { value: new THREE.Color(0.05, 0.035, 0.025) },
         uBrowThreshold: { value: 0.55 },
@@ -38,21 +119,20 @@ export function createSkinUniforms(textures) {
         uMottle: { value: 0.35 },
         uMakeup: { value: 0.0 },
         uMicroScale: { value: 9.0 },
-        uMicroStrength: { value: 0.55 },
+        uMicroStrength: { value: 0.5 },
+        uSssWidth: { value: 1.0 },
+        uTranslucency: { value: 1.0 },
         uMouthOpen: { value: 0.0 },
         uSkinDebug: { value: 0 }
     };
 }
 
 const SKIN_VERTEX_PARS = /* glsl */`
-attribute float aAo;
-varying float vAo;
 varying float vPart;
 varying vec3 vRest;
 `;
 
 const SKIN_VERTEX_POST = /* glsl */`
-vAo = aAo;
 vPart = aPart;
 vRest = position;
 `;
@@ -60,11 +140,16 @@ vRest = position;
 const SKIN_FRAGMENT_PARS = /* glsl */`
 uniform sampler2D tSkinMaps;
 uniform sampler2D tSkinMaps2;
+uniform sampler2D tSkinMaps3;
 uniform sampler2D tSkinNormal;
 uniform sampler2D tSkinMicro;
-uniform vec3 uSkinBase;
-uniform vec3 uSkinRed;
+uniform sampler2D tSkinLut;
+uniform float uMelanin;
+uniform float uHemoglobin;
+uniform float uCarotene;
 uniform float uRedness;
+uniform float uSpotAmount;
+uniform vec2 uSpotOffset;
 uniform vec3 uLipColor;
 uniform float uLipStrength;
 uniform vec3 uHairColor;
@@ -81,88 +166,168 @@ uniform float uMottle;
 uniform float uMakeup;
 uniform float uMicroScale;
 uniform float uMicroStrength;
+uniform float uSssWidth;
+uniform float uTranslucency;
 uniform float uMouthOpen;
 uniform float uSkinDebug;
 vec3 skinDebugColor;
-varying float vAo;
 varying float vPart;
 varying vec3 vRest;
 
 vec3 skinSmoothNormal;
+vec3 skinMidNormal;
 float skinCavity;
 float skinInterior;
+float skinCurv;
+float skinThin;
+float skinAo;
+float skinMicroFade;
+vec3 skinAlbedo;
 
-float skinHash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+// Two-layer chromophore reflectance. Absorption spectra reduced to RGB
+// (eumelanin ~ lambda^-3.5; oxy-haemoglobin low in red, high in green;
+// venous blood absorbs more red -> bluish; carotene absorbs blue).
+vec3 skinChromophores(float mel, float hbO, float hbD, float car) {
+    const vec3 dermis = vec3(0.88, 0.8, 0.72);
+    const vec3 sMel = vec3(0.32, 0.53, 0.82);
+    const vec3 sHbO = vec3(0.05, 1.0, 0.7);
+    const vec3 sHbD = vec3(0.32, 0.72, 0.42);
+    const vec3 sCar = vec3(0.0, 0.1, 1.0);
+    return dermis * exp(-(mel * sMel + hbO * sHbO + hbD * sHbD + car * sCar));
 }
 
-// Wrapped diffuse per colour channel: red light reaches further around the
-// terminator (subsurface scattering in the dermis).
-vec3 skinWrapDiffuse(float nlRough, float nlSmooth) {
-    vec3 wrap = vec3(0.32, 0.16, 0.11);
-    vec3 nl = vec3(nlSmooth, mix(nlSmooth, nlRough, 0.6), nlRough);
-    vec3 d = clamp((nl + wrap) / ((1.0 + wrap) * (1.0 + wrap)), 0.0, 1.0);
-    return d;
+vec3 skinLut(float nl, float curv) {
+    vec3 v = texture2D(tSkinLut, vec2(nl * 0.5 + 0.5, curv)).rgb;
+    return pow( v, vec3( 2.2 ) );   // undo the 1/2.2 storage curve
+}
+
+// Specular lobe with roughness widened by the light's apparent size
+// (energy renormalised, Karis 2013), GGX / Smith-correlated / Schlick.
+float skinGGX(float rough, float widen, float dotNL, float dotNV, float dotNH) {
+    float a = rough * rough;
+    float aw = min(1.0, a + widen);
+    float norm = (a / aw) * (a / aw);
+    float a2 = aw * aw;
+    float d = dotNH * dotNH * (a2 - 1.0) + 1.0;
+    float D = a2 / (PI * d * d);
+    float gv = dotNL * sqrt(dotNV * dotNV * (1.0 - a2) + a2);
+    float gl = dotNV * sqrt(dotNL * dotNL * (1.0 - a2) + a2);
+    float V = 0.5 / max(gv + gl, 1e-5);
+    return D * V * mix(1.0, norm, 0.6);
 }
 `;
 
-// Replaces the direct-light term with the wrapped/subsurface version.
+// Direct lighting: pre-integrated SSS diffuse + dual-lobe specular + transmission.
 const SKIN_DIRECT = /* glsl */`
 #include <lights_physical_pars_fragment>
 void RE_Direct_Skin( const in IncidentLight directLight, const in vec3 geometryPosition, const in vec3 geometryNormal, const in vec3 geometryViewDir, const in vec3 geometryClearcoatNormal, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
-    float nlRough = dot( geometryNormal, directLight.direction );
-    float nlSmooth = dot( skinSmoothNormal, directLight.direction );
-    float dotNL = saturate( nlRough );
-    vec3 irradiance = dotNL * directLight.color;
-    #ifdef USE_CLEARCOAT
-        float dotNLcc = saturate( dot( geometryClearcoatNormal, directLight.direction ) );
-        vec3 ccIrradiance = dotNLcc * directLight.color;
-        clearcoatSpecularDirect += ccIrradiance * BRDF_GGX_Clearcoat( directLight.direction, geometryViewDir, geometryClearcoatNormal, material );
-    #endif
+    vec3 L = directLight.direction;
+    float nlB = dot( geometryNormal, L );
+    float nlG = dot( skinMidNormal, L );
+    float nlR = dot( skinSmoothNormal, L );
+    float curv = skinCurv;
+    vec3 sss = vec3( skinLut( nlR, curv ).r, skinLut( nlG, curv ).g, skinLut( nlB, curv ).b );
+
+    float dotNL = saturate( nlB );
+    float dotNV = saturate( dot( geometryNormal, geometryViewDir ) );
+    vec3 H = normalize( L + geometryViewDir );
+    float dotNH = saturate( dot( geometryNormal, H ) );
+    float dotVH = saturate( dot( geometryViewDir, H ) );
+    float F = 0.028 + ( 1.0 - 0.028 ) * pow( 1.0 - dotVH, 5.0 );
+    float r = material.roughness;
+    // Softbox-sized lights: ~0.12 alpha widening.
+    float spec = 0.85 * skinGGX( r * 0.75, 0.03, dotNL, dotNV, dotNH ) + 0.15 * skinGGX( min( 1.0, r * 1.35 ), 0.03, dotNL, dotNV, dotNH );
+    float specOcc = ( 1.0 - 0.7 * skinCavity ) * mix( 1.0, skinAo, 0.6 );
+    // Back/rim lights cast no shadow maps: the head would hide them from
+    // surfaces facing the camera, so they only graze silhouettes.
+    float behind = saturate( -dot( L, geometryViewDir ) * 2.5 );
+    float rimAtt = mix( 1.0, pow( 1.0 - dotNV, 2.0 ), behind );
+    specOcc *= rimAtt;
+    reflectedLight.directSpecular += directLight.color * dotNL * F * spec * specOcc * ( 1.0 - skinInterior );
     #ifdef USE_SHEEN
-        sheenSpecularDirect += irradiance * BRDF_Sheen( directLight.direction, geometryViewDir, geometryNormal, material.sheenColor, material.sheenRoughness );
+        sheenSpecularDirect += dotNL * directLight.color * BRDF_Sheen( L, geometryViewDir, geometryNormal, material.sheenColor, material.sheenRoughness );
     #endif
-    reflectedLight.directSpecular += irradiance * BRDF_GGX( directLight.direction, geometryViewDir, geometryNormal, material ) * (1.0 - 0.6 * skinCavity);
-    vec3 diffuseIrr = skinWrapDiffuse( nlRough, nlSmooth ) * directLight.color * 1.06;
-    reflectedLight.directDiffuse += diffuseIrr * BRDF_Lambert( material.diffuseColor ) * (1.0 - skinInterior * 0.8);
+
+    vec3 diffuse = sss * directLight.color * ( 1.0 - F * 0.5 );
+    // Contact darkening where the shadow map is too coarse (nostrils, lip corners).
+    diffuse *= mix( 1.0, skinAo, 0.3 ) * rimAtt;
+    reflectedLight.directDiffuse += diffuse * BRDF_Lambert( material.diffuseContribution ) * ( 1.0 - skinInterior * 0.85 );
+
+    // Thin-tissue transmission (back/rim light through ears and nostrils).
+    vec3 Lt = normalize( L + skinSmoothNormal * 0.35 );
+    float back = pow( saturate( dot( geometryViewDir, -Lt ) ), 3.0 ) * 0.8 + saturate( -nlR ) * 0.25;
+    vec3 transTint = skinAlbedo * vec3( 1.0, 0.32, 0.22 );
+    reflectedLight.directDiffuse += directLight.color * back * skinThin * uTranslucency * transTint * 0.55;
 }
 #undef RE_Direct
 #define RE_Direct RE_Direct_Skin
 `;
 
+// Shadowed key light: red-shifted penumbra (light scattering under the edge).
+const SKIN_SHADOW_SEARCH = 'directLight.color *= ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;';
+const SKIN_SHADOW_REPLACE = /* glsl */`{
+            float sh = ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;
+            float pen = sh * ( 1.0 - sh ) * 4.0;
+            directLight.color *= clamp( vec3( sh ) + pen * vec3( 0.16, 0.03, 0.0 ) * ( 1.0 - skinInterior ), 0.0, 1.0 );
+        }`;
+
 const SKIN_ALBEDO = /* glsl */`
 vec4 maps = texture2D( tSkinMaps, vUv );
 vec4 maps2 = texture2D( tSkinMaps2, vUv );
+vec4 maps3 = texture2D( tSkinMaps3, vUv );
 vec2 microUv = vUv * vec2( 2.0, 1.0 ) * uMicroScale;
 vec4 micro = texture2D( tSkinMicro, microUv );
+// Fade sub-pixel pores (they would only sparkle); their effect moves into roughness.
+float footprint = length( fwidth( microUv ) ) * 512.0;
+skinMicroFade = 1.0 / ( 1.0 + max( footprint - 0.8, 0.0 ) * 0.9 );
 skinCavity = clamp( (micro.a - 0.5) * 1.6, 0.0, 1.0 );
 float part = floor( vPart + 0.5 );
 
 // Interior of mouth / eye sockets: darker, wetter, redder.
 float mouthSocket = part == 1.0 ? 1.0 : 0.0;
 float eyeSocket = part == 2.0 ? 1.0 : 0.0;
-// Depth behind the lips (rest pose, metres): the further in, the darker.
 float mouthDepth = clamp( (0.112 - vRest.z) / 0.03, 0.0, 1.0 );
 skinInterior = mouthSocket * mix( 0.35, 0.92, mouthDepth ) + eyeSocket * 0.6;
+skinCurv = clamp( maps3.a * 0.8 * uSssWidth + 0.1, 0.0, 0.7 );
+skinThin = maps3.b;
 
-// Base tone with low-frequency mottling (melanin) and haemoglobin.
-float mott = maps2.a - 0.5;
-vec3 albedo = uSkinBase * ( 1.0 + mott * uMottle * 0.35 );
-float red = clamp( maps.r * uRedness * ( 0.85 + mott * 0.6 ), 0.0, 1.0 );
-albedo = mix( albedo, albedo * uSkinRed / max( uSkinBase, vec3( 0.05 ) ) * 0.9, red * 0.42 );
-// Periorbital tone (thinner skin, venous tint), stronger with age.
-albedo *= mix( vec3( 1.0 ), vec3( 0.83, 0.76, 0.8 ), maps2.b * uPeri );
-// Fine cavity darkening from the pore map.
-albedo *= 1.0 - skinCavity * 0.12;
-
-// Lips (vermilion), with optional subtle lipstick.
+// --- chromophores
 float lips = maps.g;
-vec3 lipTone = mix( uLipColor, uLipColor * vec3( 1.15, 0.8, 0.85 ), uMakeup );
-albedo = mix( albedo, lipTone, lips * uLipStrength );
+float mott = maps2.a - 0.5;
+float mott2 = texture2D( tSkinMaps2, vUv * 3.7 + 0.31 ).a - 0.5;      // finer blotchiness
+float spotField = texture2D( tSkinMicro, microUv * 0.43 + uSpotOffset ).b;
+float spotThr = 1.0 - uSpotAmount * ( 0.1 + maps3.g * 0.5 );
+float spot = smoothstep( spotThr, spotThr + 0.25, spotField );
+float mel = uMelanin * ( 1.0 + ( maps3.r - 0.5 ) * 0.9 + mott * uMottle * 0.35 );
+mel += spot * ( 0.1 + uMelanin * 0.32 );
+mel *= 1.0 + 0.15 * lips;
+float flush = maps.r * uRedness * ( 1.0 - 0.6 * smoothstep( 0.15, 0.6, maps2.b ) ) * ( 1.0 - 0.45 * maps3.b * ( 1.0 - lips ) );
+float hbO = uHemoglobin * ( 0.62 + flush * 0.55 + mott2 * 0.4 + mott * 0.25 );
+// Vermilion: thin epidermis over dense capillaries, partly venous (dusky),
+// darker towards the parting line and the corners.
+float lipParting = smoothstep( 0.0045, 0.0, abs( vRest.y + 0.0335 ) ) * lips;
+float lipStriae = 0.5 + 0.5 * sin( vRest.x * 2300.0 + mott2 * 9.0 );
+hbO = mix( hbO, uHemoglobin * ( 1.7 + 1.2 * uLipStrength + uMakeup * 0.3 ) * ( 0.9 + 0.2 * lipStriae ), lips );
+// Periorbital / temple venous tint and thin skin.
+float hbD = maps2.b * uPeri * 0.5 + 0.04 + lips * ( 0.24 - 0.1 * uMakeup ) + lipParting * 0.25;
+// Periorbital hyperpigmentation (darker, brownish lids and under-eye).
+mel += maps2.b * uPeri * ( 0.12 + uMelanin * 0.3 );
+float car = uCarotene * ( 1.0 - 0.6 * lips );
+vec3 albedo = skinChromophores( mel, hbO, hbD, car );
+// Less dermal collagen scattering in the vermilion: darker overall.
+albedo *= ( 1.0 - 0.22 * lips ) * ( 1.0 - 0.18 * lipParting );
+// Vermilion border (white roll): slightly paler rim around the lips.
+albedo *= 1.0 + 0.07 * lips * ( 1.0 - lips ) * 4.0;
+// Fine pore cavities trap light; mm-scale tonal unevenness.
+albedo *= 1.0 - skinCavity * 0.1 * skinMicroFade;
+float tone = texture2D( tSkinMicro, microUv * 0.21 + 0.71 ).a - 0.5;
+albedo *= 1.0 + tone * 0.07 * ( 1.0 - lips );
+// Optional subtle lip colour (makeup) on top of the natural vermilion.
+albedo = mix( albedo, uLipColor, lips * uMakeup * 0.28 );
 
 // Brows painted under the strand geometry (fills gaps, follicle density).
 float browField = maps.b;
-float brow = smoothstep( uBrowThreshold, uBrowThreshold + 0.3, browField ) * uBrowDensity;
+float brow = smoothstep( uBrowThreshold + 0.14, uBrowThreshold + 0.4, browField ) * uBrowDensity;
 float follicle = smoothstep( 0.35, 0.75, micro.a );
 albedo = mix( albedo, uBrowColor, clamp( brow * ( 0.22 + 0.3 * follicle ), 0.0, 1.0 ) );
 
@@ -170,9 +335,10 @@ albedo = mix( albedo, uBrowColor, clamp( brow * ( 0.22 + 0.3 * follicle ), 0.0, 
 float beardField = maps.a;
 float beard = smoothstep( uBeardThreshold - 0.3, uBeardThreshold + 0.6, beardField ) * uBeardDensity;
 float dots = smoothstep( 0.45, 0.8, texture2D( tSkinMicro, microUv * 2.7 + 0.37 ).a );
-vec3 stubble = mix( uHairColor, vec3( 0.12, 0.13, 0.15 ), 0.35 );
-albedo = mix( albedo, albedo * 0.82 * mix( vec3( 1.0 ), stubble * 4.0, 0.25 ), beard * 0.55 );
-albedo = mix( albedo, stubble, beard * dots * 0.55 );
+vec3 stubble = mix( uHairColor, vec3( 0.1, 0.11, 0.13 ), 0.4 );
+// Shaved area: bluish-grey cast from hair under the skin, then visible dots.
+albedo = mix( albedo, albedo * vec3( 0.8, 0.82, 0.88 ), beard * 0.6 );
+albedo = mix( albedo, stubble, beard * dots * 0.5 );
 
 // Scalp hair base colour under strand hair (hides gaps between strands).
 float scalpField = maps2.r;
@@ -185,26 +351,31 @@ albedo = mix( albedo, vec3( 0.32, 0.09, 0.09 ), mouthSocket * 0.85 );
 albedo *= 1.0 - mouthSocket * mouthDepth * 0.75;
 albedo = mix( albedo, albedo * vec3( 0.75, 0.55, 0.55 ), eyeSocket );
 
+skinAlbedo = albedo;
 diffuseColor.rgb = albedo;
-skinDebugColor = uSkinDebug < 1.5 ? albedo : uSkinDebug < 2.5 ? vec3(maps.g, maps.r, maps.b) : uSkinDebug < 3.5 ? vec3(vAo) : vec3(maps.a, maps2.r, maps2.b);
+skinDebugColor = uSkinDebug < 1.5 ? albedo : uSkinDebug < 2.5 ? vec3( maps.g, maps.r, maps.b ) : uSkinDebug < 3.5 ? vec3( texture2D( tSkinNormal, vUv ).b ) : vec3( maps3.a, maps3.b, maps3.g );
 float skinOil = maps2.g;
 float skinLips = lips;
 float skinBeard = beard;
 float skinScalp = scalp;
+float skinPeri = maps2.b;
 `;
 
 const SKIN_ROUGHNESS = /* glsl */`
 float roughnessFactor = roughness;
-roughnessFactor = mix( roughnessFactor, roughnessFactor * 0.72, skinOil );
-roughnessFactor = mix( roughnessFactor, 0.36, skinLips * 0.8 );
+roughnessFactor = mix( roughnessFactor, roughnessFactor * 0.78, skinOil );
+roughnessFactor = mix( roughnessFactor, mix( 0.4, 0.3, uMakeup ), skinLips * 0.85 );
 roughnessFactor = mix( roughnessFactor, 0.62, max( skinBeard * 0.5, skinScalp * 0.7 ) );
-roughnessFactor = mix( roughnessFactor, 0.26, max( mouthSocket, eyeSocket ) );
-roughnessFactor += skinCavity * 0.1;
-roughnessFactor = clamp( roughnessFactor, 0.18, 0.9 );
+roughnessFactor = mix( roughnessFactor, 0.28, max( mouthSocket, eyeSocket ) );
+// Pores: cavities rougher; mip-filtered micro relief adds roughness.
+roughnessFactor += skinCavity * 0.08 * skinMicroFade + uMicroStrength * ( 0.03 + 0.1 * ( 1.0 - skinMicroFade ) );
+roughnessFactor += uAge * 0.04;
+roughnessFactor = clamp( roughnessFactor, 0.22, 0.9 );
 `;
 
 const SKIN_NORMAL = /* glsl */`
 skinSmoothNormal = normal;
+skinMidNormal = normal;
 {
     // Tangent frame from screen-space derivatives (no tangent attribute).
     vec3 q0 = dFdx( - vViewPosition );
@@ -221,37 +392,45 @@ skinSmoothNormal = normal;
     mat3 tbn = mat3( T * scale, B * scale, N );
 
     vec4 macro = texture2D( tSkinNormal, vUv );
-    vec3 nMacro = macro.xyz * 2.0 - 1.0;
-    // Age wrinkles from the height channel (central differences).
-    vec2 texel = vec2( 1.0 / 2048.0, 1.0 / 1024.0 );
+    vec2 nMacro = macro.xy * 2.0 - 1.0;
+    // Age folds from the height channel (central differences, wide taps so
+    // folds read as soft relief rather than drawn lines).
+    vec2 texel = vec2( 1.5 / 2048.0, 1.5 / 1024.0 );
     float hL = texture2D( tSkinNormal, vUv - vec2( texel.x, 0.0 ) ).a;
     float hR = texture2D( tSkinNormal, vUv + vec2( texel.x, 0.0 ) ).a;
     float hD = texture2D( tSkinNormal, vUv - vec2( 0.0, texel.y ) ).a;
     float hU = texture2D( tSkinNormal, vUv + vec2( 0.0, texel.y ) ).a;
-    vec2 wrinkleGrad = vec2( hR - hL, hU - hD ) * 5.0 * uAge;
-    vec3 nMicro = micro.xyz * 2.0 - 1.0;
-    float microAmt = uMicroStrength * ( 1.0 - 0.6 * skinScalp ) * ( 1.0 - skinInterior );
-    vec3 combined = normalize( vec3(
-        nMacro.xy + nMicro.xy * microAmt - wrinkleGrad,
-        nMacro.z ) );
-    normal = normalize( tbn * combined );
-    // Smoothed normal for subsurface diffuse keeps the macro creases only.
-    skinSmoothNormal = normalize( tbn * normalize( vec3( nMacro.xy - wrinkleGrad * 0.6, nMacro.z ) ) );
+    vec2 wrinkleGrad = vec2( hR - hL, hU - hD ) * 4.0 * uAge;
+    vec2 nMicro = micro.xy * 2.0 - 1.0;
+    // Pore visibility by region: strong on nose/cheeks, weak on lids and lips.
+    float poreMask = ( 0.45 + 0.6 * skinOil + 0.25 * maps.r ) * ( 1.0 - 0.85 * skinLips ) * ( 1.0 - 0.9 * smoothstep( 0.1, 0.5, skinPeri ) );
+    float microAmt = uMicroStrength * poreMask * skinMicroFade * ( 1.0 - 0.6 * skinScalp ) * ( 1.0 - skinInterior );
+    // Finer second octave, rotated, for non-repetitive relief.
+    vec2 nMicro2 = texture2D( tSkinMicro, mat2( 0.8, 0.6, -0.6, 0.8 ) * microUv * 2.3 + 0.17 ).xy * 2.0 - 1.0;
+    // Mid-frequency relief (1-3 mm skin texture), visible at broadcast distance.
+    vec2 nMeso = texture2D( tSkinMicro, mat2( 0.6, -0.8, 0.8, 0.6 ) * microUv * 0.31 + 0.53 ).xy * 2.0 - 1.0;
+    vec2 detail = nMacro - wrinkleGrad + nMeso * ( 0.14 + 0.1 * uAge ) * poreMask * ( 1.0 - skinInterior );
+    vec2 xy = detail + ( nMicro + nMicro2 * 0.5 ) * microAmt;
+    normal = normalize( tbn * vec3( xy, 1.0 ) );
+    // Scattering normals: red sees only the macro shape, green half the folds.
+    skinSmoothNormal = normalize( tbn * vec3( nMacro * 0.5 - wrinkleGrad * 0.2, 1.0 ) );
+    skinMidNormal = normalize( tbn * vec3( detail * 0.8 + nMicro * microAmt * 0.25, 1.0 ) );
+    skinAo = macro.b;
 }
 `;
 
 const SKIN_AO = /* glsl */`
 {
-    float ambientOcclusion = mix( 1.0, vAo, 0.75 ) * ( 1.0 - skinInterior * 0.85 );
-    reflectedLight.indirectDiffuse *= ambientOcclusion;
-    reflectedLight.indirectSpecular *= ambientOcclusion * ambientOcclusion;
-    #if defined( USE_CLEARCOAT )
-        clearcoatSpecularIndirect *= ambientOcclusion * ambientOcclusion;
-    #endif
+    float ao = skinAo;
+    // Coloured occlusion: light that reaches cavities has scattered through
+    // tissue, so occluded skin keeps more red.
+    vec3 aoC = mix( vec3( ao ), pow( vec3( ao ), vec3( 0.55, 1.0, 1.2 ) ), 0.8 ) * ( 1.0 - skinInterior * 0.85 );
+    reflectedLight.indirectDiffuse *= aoC;
+    float specAo = ao * ao * ( 1.0 - 0.5 * skinCavity ) * ( 1.0 - skinInterior * 0.9 );
+    reflectedLight.indirectSpecular *= specAo;
     #if defined( USE_SHEEN )
-        sheenSpecularIndirect *= ambientOcclusion;
+        sheenSpecularIndirect *= ao;
     #endif
-    reflectedLight.directSpecular *= mix( 1.0, vAo, 0.5 );
 }
 `;
 
@@ -259,17 +438,15 @@ export function createSkinMaterial(textures, deformUniforms) {
     const uniforms = createSkinUniforms(textures);
     const material = new THREE.MeshPhysicalMaterial({
         color: 0xffffff,
-        roughness: 0.52,
+        roughness: 0.46,
         metalness: 0,
-        specularIntensity: 0.55,
+        specularIntensity: 1.0,
         specularColor: new THREE.Color(1, 1, 1),
         ior: 1.4,
-        clearcoat: 0.22,
-        clearcoatRoughness: 0.34,
-        sheen: 0.35,
-        sheenRoughness: 0.55,
-        sheenColor: new THREE.Color(0.32, 0.26, 0.24),
-        envMapIntensity: 0.9
+        sheen: 0.06,
+        sheenRoughness: 0.7,
+        sheenColor: new THREE.Color(0.32, 0.24, 0.21),
+        envMapIntensity: 0.85
     });
     patchHeadMaterial(material, deformUniforms, {
         cacheKey: 'skin',
@@ -285,8 +462,39 @@ export function createSkinMaterial(textures, deformUniforms) {
             ['#include <normal_fragment_maps>', SKIN_NORMAL],
             ['#include <aomap_fragment>', SKIN_AO],
             ['#include <opaque_fragment>', '#include <opaque_fragment>\nif ( uSkinDebug > 0.5 ) gl_FragColor = vec4( skinDebugColor, 1.0 );']
-        ]
+        ],
+        onShader(shader) {
+            // lights_fragment_begin is included verbatim; expand and patch the
+            // directional shadow term for the red penumbra.
+            const chunk = THREE.ShaderChunk.lights_fragment_begin;
+            if (chunk.includes(SKIN_SHADOW_SEARCH)) {
+                shader.fragmentShader = shader.fragmentShader.replace('#include <lights_fragment_begin>',
+                    chunk.replace(SKIN_SHADOW_SEARCH, SKIN_SHADOW_REPLACE));
+            }
+        }
     });
     material.userData.skinUniforms = uniforms;
     return material;
+}
+
+/**
+ * Maps a persona's skin description to shader uniforms. Concentrations are
+ * relative chromophore densities: melanin ~0.5 (very fair) .. 3 (dark brown),
+ * haemoglobin ~0.2 (pale) .. 0.45 (ruddy), carotene 0 .. 0.35 (yellow/olive).
+ */
+export function applySkinPersona(s, persona) {
+    const sk = persona.skin;
+    s.uMelanin.value = sk.melanin;
+    s.uHemoglobin.value = sk.hemoglobin;
+    s.uCarotene.value = sk.carotene;
+    s.uRedness.value = sk.redness;
+    s.uMottle.value = sk.mottle;
+    s.uPeri.value = sk.peri;
+    s.uMakeup.value = sk.makeup;
+    s.uSpotAmount.value = sk.spots;
+    s.uSpotOffset.value.set(sk.spotOffset[0], sk.spotOffset[1]);
+    s.uLipColor.value.setRGB(sk.lip[0], sk.lip[1], sk.lip[2]);
+    s.uLipStrength.value = persona.female ? 0.7 : 0.25;
+    s.uAge.value = Math.min(1, 0.1 + persona.ageT * 0.95);
+    s.uMicroStrength.value = 0.34 + persona.ageT * 0.16 + (persona.female ? -0.06 : 0.04);
 }

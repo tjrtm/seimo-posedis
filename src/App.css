@@ -1643,3 +1643,125 @@ textarea:focus-visible,
   background: linear-gradient(180deg, transparent 0%, rgba(7, 11, 10, 0.62) 34%, rgba(7, 11, 10, 0.94) 92%);
 }
 .realistic-face-canvas { filter: saturate(0.94) contrast(1.025); }
+
+/* Broadcast lower third over the 3D speaker: a compact name strap and a short
+   caption block; the gradient only grades the bottom of the frame so the
+   speaker's jacket and tie stay readable. */
+.chamber-overlay {
+  padding: 0 clamp(14px, 2.6vw, 30px) clamp(12px, 2vw, 22px);
+  gap: 7px;
+  background: linear-gradient(180deg, transparent 0%, rgba(6, 9, 9, 0.18) 30%, rgba(6, 9, 9, 0.66) 78%, rgba(6, 9, 9, 0.82) 100%);
+}
+.chamber-overlay .stage-pill {
+  margin-bottom: -2px;
+  padding: 3px 8px;
+  font-size: 0.56rem;
+  letter-spacing: 0.14em;
+  background: rgba(16, 20, 18, 0.62);
+  backdrop-filter: blur(6px);
+}
+.chamber-overlay .speaker-info {
+  align-self: flex-start;
+  display: grid;
+  grid-template-columns: auto auto;
+  justify-content: start;
+  align-items: center;
+  column-gap: 10px;
+  row-gap: 3px;
+  max-width: min(100%, 620px);
+  padding: 9px 16px 10px 14px;
+  border-left: 3px solid #c4aa72;
+  border-radius: 3px 8px 8px 3px;
+  background: linear-gradient(90deg, rgba(14, 18, 17, 0.9), rgba(14, 18, 17, 0.74));
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(8px);
+}
+.chamber-overlay .speaker-name {
+  grid-column: 1 / -1;
+  font-size: clamp(1.02rem, 1.9vw, 1.36rem);
+  line-height: 1.12;
+}
+.chamber-overlay .speaker-title { font-size: 0.82rem; }
+.chamber-overlay .speaker-title:empty,
+.chamber-overlay .speaker-party:empty { display: none; }
+.chamber-overlay .speaker-party {
+  margin-top: 0;
+  justify-self: start;
+  padding: 2px 9px;
+  font-size: 0.66rem;
+}
+.chamber-overlay .current-speech {
+  margin-top: 2px;
+  max-width: 72ch;
+  max-height: 4.5em;
+  font-size: clamp(0.82rem, 1.25vw, 0.92rem);
+  line-height: 1.5;
+  color: rgba(240, 244, 240, 0.92);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.75), 0 0 14px rgba(0, 0, 0, 0.5);
+}
+@media (max-width: 640px) {
+  .chamber-overlay .speaker-info { padding: 7px 12px 8px 11px; }
+  .chamber-overlay .current-speech { max-height: 4.5em; font-size: 0.82rem; }
+}
+
+/* 3D talking head: loading placeholder, fade-in and fallback note. */
+.seimas-head3d-canvas { animation: seimas-head-in 700ms ease-out both; }
+@keyframes seimas-head-in { from { opacity: 0; } to { opacity: 1; } }
+.seimas-head-loading {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 12px;
+  padding-bottom: 18%;
+  color: rgba(236, 238, 230, 0.78);
+  font-size: 0.74rem;
+  letter-spacing: 0.08em;
+  text-align: center;
+  pointer-events: none;
+  background:
+    radial-gradient(38% 46% at 50% 40%, rgba(214, 196, 160, 0.10), transparent 70%),
+    radial-gradient(70% 60% at 50% 100%, rgba(0, 0, 0, 0.35), transparent 70%);
+}
+.seimas-head-loading__silhouette {
+  width: clamp(90px, 18%, 150px);
+  aspect-ratio: 3 / 4;
+  border-radius: 48% 48% 40% 40% / 42% 42% 58% 58%;
+  background: linear-gradient(110deg, rgba(255, 255, 255, 0.05) 30%, rgba(255, 255, 255, 0.13) 50%, rgba(255, 255, 255, 0.05) 70%);
+  background-size: 220% 100%;
+  animation: seimas-head-shimmer 1.6s ease-in-out infinite;
+}
+.seimas-head-loading__bar {
+  width: 120px;
+  height: 2px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+.seimas-head-loading__bar i {
+  display: block;
+  width: 40%;
+  height: 100%;
+  background: #c4aa72;
+  animation: seimas-head-bar 1.3s ease-in-out infinite;
+}
+@keyframes seimas-head-shimmer { from { background-position: 120% 0; } to { background-position: -120% 0; } }
+@keyframes seimas-head-bar { from { transform: translateX(-100%); } to { transform: translateX(260%); } }
+.seimas-head-note {
+  position: absolute;
+  top: 44px;
+  right: 16px;
+  z-index: 2;
+  max-width: min(70%, 320px);
+  padding: 5px 10px;
+  border: 1px solid rgba(227, 211, 176, 0.22);
+  border-radius: 999px;
+  background: rgba(20, 24, 22, 0.66);
+  color: rgba(238, 232, 214, 0.86);
+  font-size: 0.62rem;
+  letter-spacing: 0.04em;
+  pointer-events: none;
+  transition: opacity 600ms ease;
+}
+.seimas-head-note.is-hidden { opacity: 0; }

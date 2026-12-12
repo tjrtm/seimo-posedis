@@ -1,8 +1,14 @@
-// Procedural neck/shoulders and parliamentary clothing (suit jacket with
-// lapels, shirt + collar + tie, or blazer + blouse), glasses and jewellery.
-// The torso is a loft of superellipse cross-sections fitted to the speaker's
-// baked neck; clothing layers are offsets of the same surface, so hair and
-// clothes share one collider.
+// Procedural neck/shoulders and parliamentary clothing, glasses and jewellery.
+//
+// The body under the clothes is a loft of superellipse cross-sections fitted
+// to the speaker's baked neck (TorsoModel). Garments are tailored panels laid
+// out in front-projected (x, y) or polar (y, phi) pattern space and wrapped
+// onto offsets of that surface:
+//   shirt / shell top / blouse  -> collar band + fall with spread points
+//   tie knot + blade (dimple)   -> jacket body with padded shoulders,
+//   notch lapels with roll and edge thickness, top collar, pocket, buttons.
+// Per-vertex ambient occlusion (vertex colours) darkens overlaps and seams; a
+// multiply-blended ring adds the contact shadow of the collar on the neck.
 import * as THREE from 'three';
 import { mulberry32 } from './persona.js';
 import { patchHeadMaterial } from './shader_lib.js';
@@ -11,62 +17,66 @@ function smoothstep(a, b, x) {
     const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
     return t * t * (3 - 2 * t);
 }
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, t) => a + (b - a) * t;
+// Polynomial smooth minimum (rounded corner of radius ~k).
+function smin(a, b, k) {
+    const h = Math.max(k - Math.abs(a - b), 0) / k;
+    return Math.min(a, b) - h * h * k * 0.25;
+}
+const gauss = (x, w) => Math.exp(-(x * x) / (w * w));
 
 // ----------------------------------------------------------- torso model
 
 const PROFILE_Y0 = -0.06;
 const PROFILE_DY = 0.004;
-const PROFILE_ROWS = 30;
+const PROFILE_ROWS = 42;
 const PROFILE_BINS = 48;
+const JACKET_OFFSET = 0.011;
 
 /**
- * Torso as a polar function around the neck axis: r(y, phi) (phi = 0 at the
- * front, +phi towards the character's left). A parametric shoulder/chest
- * superellipse is combined with the measured radius of the baked head mesh
- * (whose neck flares into the trapezius) so clothing always encloses it.
+ * Body under the clothes as a polar function around the neck axis:
+ * r(y, phi), phi = 0 at the front, +phi towards the character's left (+x).
+ * The frontal silhouette is a straight trapezius line meeting the arm line in
+ * a rounded (padded) corner; the measured radius of the baked neck is merged
+ * in so collars always enclose it.
  */
 export class TorsoModel {
     constructor(neck, persona) {
-        this.neck = neck;               // { cx, cz, a, b, y, profile }
+        this.neck = neck;               // { cx, cz, a, b, y, profile, smooth }
         this.female = persona.female;
         const build = persona.build;
-        this.shoulder = (this.female ? 0.188 : 0.216) * (0.97 + build.fullness * 0.06) * (build.headScale / (this.female ? 0.94 : 1));
-        this.chest = this.female ? 0.09 : 0.1 + build.fullness * 0.012;
-        this.yTop = neck.y + 0.014;
+        const scale = build.headScale / (this.female ? 0.94 : 1);
+        // Jacket shoulder half-width (padded); the body is inside that.
+        this.shoulder = (this.female ? 0.2 : 0.243) * (0.975 + build.fullness * 0.05) * scale;
+        this.bodyShoulder = this.shoulder - JACKET_OFFSET - 0.006;
+        this.chest = (this.female ? 0.094 : 0.108) + build.fullness * 0.014;
+        this.slope = this.female ? 2.6 : 2.85;          // dx/dy of the shoulder line (~19 deg)
+        this.yTrap = this.female ? -0.138 : -0.142;      // neck-shoulder point (collar band side bottom)
+        this.aNeck = neck.a + 0.0015;
+        this.yAcromion = this.yTrap - (this.bodyShoulder - this.aNeck) / this.slope;
+        this.yTop = -0.09;
         this.yBottom = -0.62;
     }
 
     /** Parametric section: half width, half depth, exponent, centre z. */
     section(y) {
         const n = this.neck;
-        const a0 = n.a + 0.003;
-        const yNeck = n.y - 0.012;             // where the trapezius starts
-        const yShoulder = n.y - 0.062;         // acromion height
-        let a;
-        if (y >= yNeck) a = a0;
-        else if (y >= yShoulder) {
-            const u = (yNeck - y) / (yNeck - yShoulder);
-            // Nearly straight trapezius line from the neck to the shoulder point.
-            a = a0 + (this.shoulder * 0.9 - a0) * (0.15 * (1 - Math.pow(1 - u, 3)) + 0.85 * u);
-        } else {
-            // Rounded (padded) shoulder corner, then the upper arm.
-            const u = Math.min(1, (yShoulder - y) / 0.05);
-            a = this.shoulder * 0.9 + this.shoulder * 0.1 * Math.sin(u * Math.PI / 2);
-            a -= Math.max(0, yShoulder - 0.07 - y) * 0.05;
-        }
-        const depthU = smoothstep(yNeck + 0.01, yShoulder - 0.11, y);
-        const b = (n.b + 0.003) + (this.chest - n.b - 0.003) * Math.pow(depthU, 0.8);
-        const cz = n.cz + 0.008 * depthU;
-        const e = 2 + 1.3 * smoothstep(yNeck, yShoulder - 0.03, y);
+        const lineX = this.aNeck + Math.max(0, this.yTrap - y) * this.slope;
+        const armX = this.bodyShoulder - Math.max(0, this.yAcromion - 0.04 - y) * 0.045;
+        const a = smin(lineX, armX, 0.03);
+        const depthU = smoothstep(this.yTrap + 0.005, -0.3, y);
+        const bNeck = n.b + 0.0015;
+        const b = bNeck + (this.chest - bNeck) * Math.pow(depthU, 0.75);
+        const cz = n.cz + 0.012 * depthU;
+        const e = 2 + 1.25 * smoothstep(this.yTrap, this.yAcromion - 0.03, y);
         return { a, b, cz, e };
     }
 
-    meshRadius(y, phi) {
-        const p = this.neck.profile;
-        if (!p) return 0;
+    _profile(p, y, phi) {
         const fy = (PROFILE_Y0 - y) / PROFILE_DY;
         if (fy < 0 || fy > PROFILE_ROWS - 1) return 0;
-        let fb = ((phi / (Math.PI * 2)) % 1 + 1) % 1 * PROFILE_BINS;
+        const fb = ((phi / (Math.PI * 2)) % 1 + 1) % 1 * PROFILE_BINS;
         const y0 = Math.floor(fy), b0 = Math.floor(fb) % PROFILE_BINS;
         const ty = fy - y0, tb = fb - Math.floor(fb);
         const y1 = Math.min(PROFILE_ROWS - 1, y0 + 1), b1 = (b0 + 1) % PROFILE_BINS;
@@ -74,11 +84,25 @@ export class TorsoModel {
         return (v(y0, b0) * (1 - tb) + v(y0, b1) * tb) * (1 - ty) + (v(y1, b0) * (1 - tb) + v(y1, b1) * tb) * ty;
     }
 
+    /** Raw measured neck radius (max per bin), 0 outside the measured rows. */
+    meshRadius(y, phi) {
+        return this.neck.profile ? this._profile(this.neck.profile, y, phi) : 0;
+    }
+
+    /** Smoothed neck surface radius for collars (ellipse fallback). */
+    neckRadius(y, phi) {
+        const n = this.neck;
+        const sp = Math.sin(phi), cp = Math.cos(phi);
+        const ell = 1 / Math.sqrt((sp * sp) / (n.a * n.a) + (cp * cp) / (n.b * n.b));
+        const m = n.smooth ? this._profile(n.smooth, y, phi) : 0;
+        return Math.max(m, ell * 0.97);
+    }
+
     radius(y, phi) {
         const s = this.section(y);
         const sp = Math.abs(Math.sin(phi)), cp = Math.abs(Math.cos(phi));
         const r = Math.pow(Math.pow(sp / s.a, s.e) + Math.pow(cp / s.b, s.e), -1 / s.e);
-        return Math.max(r, this.meshRadius(y, phi) + 0.002);
+        return Math.max(r, this.meshRadius(y, phi) + 0.0015);
     }
 
     /** Point on the (offset) surface at height y and polar angle phi. */
@@ -89,10 +113,10 @@ export class TorsoModel {
         return out;
     }
 
-    /** Polar angle where the surface reaches half-width halfX on the front. */
+    /** Polar angle where the offset surface reaches half-width halfX on the front. */
     phiForX(y, halfX, offset = 0) {
         let lo = 0, hi = Math.PI / 2;
-        for (let i = 0; i < 18; i++) {
+        for (let i = 0; i < 20; i++) {
             const mid = (lo + hi) / 2;
             const x = Math.sin(mid) * (this.radius(y, mid) + offset);
             if (x < halfX) lo = mid; else hi = mid;
@@ -102,11 +126,11 @@ export class TorsoModel {
 
     /** Pushes a point (hair) out of the clothed torso. */
     collide(p, margin = 0.006) {
-        if (p.y > this.yTop - 0.004) return;
+        if (p.y > this.yTop) return;
         const s = this.section(p.y);
         const dx = p.x - this.neck.cx, dz = p.z - s.cz;
         const phi = Math.atan2(dx, dz);
-        const r = this.radius(p.y, phi) + 0.016 + margin;
+        const r = this.radius(p.y, phi) + 0.017 + margin;
         const d = Math.hypot(dx, dz);
         if (d < r) {
             const k = r / Math.max(d, 1e-5);
@@ -117,21 +141,21 @@ export class TorsoModel {
 }
 
 /**
- * Measures the neck of the baked head: centre/half-extents at collar height
- * and a polar radius profile over the lower neck and trapezius flare.
+ * Measures the neck of the baked head: centre/half-extents below the jaw and
+ * a polar radius profile (raw max + smoothed) over the neck.
  */
 export function measureNeck(baked, skinEnd) {
-    const y = -0.1;
+    const yRef = -0.135;
     let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
     for (let i = 0; i < skinEnd; i++) {
         const py = baked[i * 3 + 1];
-        if (Math.abs(py - y) > 0.005) continue;
+        if (Math.abs(py - yRef) > 0.006) continue;
         const px = baked[i * 3], pz = baked[i * 3 + 2];
         minX = Math.min(minX, px); maxX = Math.max(maxX, px);
         minZ = Math.min(minZ, pz); maxZ = Math.max(maxZ, pz);
     }
-    if (!Number.isFinite(minX)) return { cx: 0, cz: 0.0, a: 0.058, b: 0.058, y, profile: null };
-    const neck = { cx: (minX + maxX) / 2, cz: (minZ + maxZ) / 2, a: (maxX - minX) / 2, b: (maxZ - minZ) / 2, y };
+    if (!Number.isFinite(minX)) return { cx: 0, cz: 0.0, a: 0.058, b: 0.055, y: -0.1, profile: null, smooth: null };
+    const neck = { cx: (minX + maxX) / 2, cz: (minZ + maxZ) / 2, a: (maxX - minX) / 2, b: (maxZ - minZ) / 2, y: -0.1 };
     const profile = new Float32Array(PROFILE_ROWS * PROFILE_BINS);
     for (let i = 0; i < skinEnd; i++) {
         const py = baked[i * 3 + 1];
@@ -139,7 +163,7 @@ export function measureNeck(baked, skinEnd) {
         if (fy < -0.5 || fy > PROFILE_ROWS - 0.5) continue;
         const dx = baked[i * 3] - neck.cx, dz = baked[i * 3 + 2] - neck.cz;
         // Ignore the jaw/chin, which overhangs the neck at the front.
-        if (py > -0.112 && dz > neck.b + 0.006) continue;
+        if (py > -0.118 && dz > neck.b + 0.004) continue;
         const phi = Math.atan2(dx, dz);
         const row = Math.round(fy);
         const bin = Math.floor(((phi / (Math.PI * 2)) % 1 + 1) % 1 * PROFILE_BINS) % PROFILE_BINS;
@@ -147,9 +171,9 @@ export function measureNeck(baked, skinEnd) {
         const k = row * PROFILE_BINS + bin;
         if (r > profile[k]) profile[k] = r;
     }
-    // Fill empty bins from neighbours and enforce monotone growth downwards.
+    // Fill empty bins from neighbours; below the end of the mesh keep the last ring.
     for (let row = 0; row < PROFILE_ROWS; row++) {
-        for (let pass = 0; pass < 4; pass++) {
+        for (let pass = 0; pass < 6; pass++) {
             for (let b = 0; b < PROFILE_BINS; b++) {
                 const k = row * PROFILE_BINS + b;
                 if (profile[k] > 0) continue;
@@ -161,48 +185,60 @@ export function measureNeck(baked, skinEnd) {
         if (row > 0) {
             for (let b = 0; b < PROFILE_BINS; b++) {
                 const k = row * PROFILE_BINS + b;
-                profile[k] = Math.max(profile[k], profile[k - PROFILE_BINS] * 0.98);
+                if (profile[k] < profile[k - PROFILE_BINS] * 0.97) profile[k] = profile[k - PROFILE_BINS] * 0.99;
             }
         }
     }
+    // Smoothed copy (circular blur over bins, light vertical blur) for collars.
+    const smooth = new Float32Array(profile.length);
+    for (let row = 0; row < PROFILE_ROWS; row++) {
+        for (let b = 0; b < PROFILE_BINS; b++) {
+            let m = 0;
+            for (let dr = -1; dr <= 1; dr++) {
+                const rr = clamp(row + dr, 0, PROFILE_ROWS - 1);
+                for (let db = -3; db <= 3; db++) {
+                    m = Math.max(m, profile[rr * PROFILE_BINS + (b + db + PROFILE_BINS) % PROFILE_BINS] * (1 - Math.abs(db) * 0.004));
+                }
+            }
+            smooth[row * PROFILE_BINS + b] = m;
+        }
+    }
     neck.profile = profile;
+    neck.smooth = smooth;
     return neck;
 }
 
 // --------------------------------------------------------------- textures
 
-function makeCanvas(size) {
-    const c = document.createElement('canvas');
-    c.width = size;
-    c.height = size;
-    return c;
+const textureCache = new Map();
+
+function cached(key, make) {
+    if (!textureCache.has(key)) textureCache.set(key, make());
+    return textureCache.get(key);
 }
 
-/** Tileable fabric height -> normal map (twill / oxford weave). */
-function fabricNormalTexture(kind) {
-    const size = 256;
+// Hash-based value noise (tileable over `period` cells).
+function makeNoise(seed) {
+    const rnd = mulberry32(seed);
+    const table = new Float32Array(256 * 256);
+    for (let i = 0; i < table.length; i++) table[i] = rnd();
+    return (x, y, period) => {
+        const xi = Math.floor(x), yi = Math.floor(y);
+        const tx = x - xi, ty = y - yi;
+        const sx = tx * tx * (3 - 2 * tx), sy = ty * ty * (3 - 2 * ty);
+        const at = (a, b) => table[(((b % period) + period) % period) * 256 + (((a % period) + period) % period)];
+        const a0 = at(xi, yi), a1 = at(xi + 1, yi), b0 = at(xi, yi + 1), b1 = at(xi + 1, yi + 1);
+        return (a0 * (1 - sx) + a1 * sx) * (1 - sy) + (b0 * (1 - sx) + b1 * sx) * sy;
+    };
+}
+
+function heightToNormal(height, size, strength) {
     const data = new Uint8Array(size * size * 4);
-    const height = new Float32Array(size * size);
-    for (let y = 0; y < size; y++) {
-        for (let x = 0; x < size; x++) {
-            let h;
-            if (kind === 'twill') {
-                const d = ((x + y) % 8) / 8;
-                h = Math.sin(d * Math.PI * 2) * 0.5 + 0.25 * Math.sin((x - y) * Math.PI * 2 / 32);
-            } else if (kind === 'silk') {
-                h = Math.sin(y * Math.PI * 2 / 4) * 0.3 + Math.sin(x * Math.PI * 2 / 64) * 0.1;
-            } else {
-                const wx = Math.sin(x * Math.PI * 2 / 6), wy = Math.sin(y * Math.PI * 2 / 6);
-                h = (((Math.floor(x / 3) + Math.floor(y / 3)) & 1) ? wx : wy) * 0.5;
-            }
-            height[y * size + x] = h;
-        }
-    }
     for (let y = 0; y < size; y++) {
         for (let x = 0; x < size; x++) {
             const hx = height[y * size + ((x + 1) % size)] - height[y * size + ((x - 1 + size) % size)];
             const hy = height[((y + 1) % size) * size + x] - height[((y - 1 + size) % size) * size + x];
-            const nx = -hx * 0.9, ny = hy * 0.9, nz = 1;
+            const nx = -hx * strength, ny = -hy * strength, nz = 1;
             const l = Math.hypot(nx, ny, nz);
             const o = (y * size + x) * 4;
             data[o] = (nx / l * 0.5 + 0.5) * 255;
@@ -211,14 +247,98 @@ function fabricNormalTexture(kind) {
             data[o + 3] = 255;
         }
     }
+    return data;
+}
+
+function dataTexture(data, size, srgb = false) {
     const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
     tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
     tex.generateMipmaps = true;
     tex.minFilter = THREE.LinearMipmapLinearFilter;
     tex.magFilter = THREE.LinearFilter;
-    tex.anisotropy = 4;
+    tex.anisotropy = 8;
+    tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
     tex.needsUpdate = true;
     return tex;
+}
+
+/**
+ * Tileable fabric normal map. One tile covers TILE metres of cloth.
+ *  wool  : 2/2 twill (diagonal wales) + heathered slub noise
+ *  cotton: fine poplin/oxford basket weave
+ *  silk  : dense woven tie silk with a faint diagonal repp
+ *  knit  : jersey rib (vertical columns of loops)
+ *  satin : very fine, mostly smooth with soft drape noise
+ */
+const FABRIC_TILE = { wool: 0.03, cotton: 0.012, silk: 0.02, knit: 0.02, satin: 0.03 };
+
+function fabricNormalTexture(kind) {
+    return cached('n:' + kind, () => {
+        const size = 512;
+        const noise = makeNoise(kind.length * 977 + 13);
+        const h = new Float32Array(size * size);
+        for (let y = 0; y < size; y++) {
+            for (let x = 0; x < size; x++) {
+                let v = 0;
+                if (kind === 'wool') {
+                    const d = ((x + y) % 32) / 32;                 // 16 wales per tile (fine twill)
+                    v = Math.sin(d * Math.PI * 2) * 0.12;
+                    v += (noise(x / 8, y / 8, 64) - 0.5) * 0.35;      // yarn slub
+                    v += (noise(x / 32, y / 32, 16) - 0.5) * 0.45;
+                    v += (noise(x / 64, y / 64, 8) - 0.5) * 0.35;
+                } else if (kind === 'cotton') {
+                    const cell = ((x >> 3) + (y >> 3)) & 1;
+                    v = (cell ? Math.sin(x * Math.PI / 4) : Math.sin(y * Math.PI / 4)) * 0.4;
+                    v += (noise(x / 16, y / 16, 32) - 0.5) * 0.3;
+                } else if (kind === 'silk') {
+                    v = Math.sin((x - y) * Math.PI * 2 / 24) * 0.25 + Math.sin(y * Math.PI * 2 / 4) * 0.12;
+                    v += (noise(x / 16, y / 16, 32) - 0.5) * 0.15;
+                } else if (kind === 'knit') {
+                    const col = (x % 16) / 16;
+                    const row = (y % 12) / 12;
+                    v = Math.cos((col - 0.5) * Math.PI * 2) * 0.5 * (0.7 + 0.3 * Math.sin(row * Math.PI * 2 + (x % 32 < 16 ? 0 : Math.PI)));
+                    v += (noise(x / 8, y / 8, 64) - 0.5) * 0.2;
+                } else {
+                    v = (noise(x / 64, y / 64, 8) - 0.5) * 0.4 + Math.sin(y * Math.PI * 2 / 6) * 0.04;
+                }
+                h[y * size + x] = v;
+            }
+        }
+        return dataTexture(heightToNormal(h, size, kind === 'satin' ? 1.2 : 2.2), size);
+    });
+}
+
+/** Albedo modulation (grey, ~0.9 mean): heathering, chalk/pin stripes, shirt stripes. */
+function fabricAlbedoTexture(kind, pattern) {
+    return cached('a:' + kind + ':' + pattern, () => {
+        const size = 512;
+        const noise = makeNoise(kind.length * 31 + pattern.length * 7 + 5);
+        const data = new Uint8Array(size * size * 4);
+        for (let y = 0; y < size; y++) {
+            for (let x = 0; x < size; x++) {
+                let v = 0.9;
+                if (kind === 'wool') {
+                    v += (noise(x / 4, y / 4, 128) - 0.5) * 0.07 + (noise(x / 32, y / 32, 16) - 0.5) * 0.05;
+                    v += (((x + y) % 16) < 8 ? 0.012 : -0.012);
+                    if (pattern === 'chalk') v += 0.1 * smoothstep(5, 1, Math.abs((x % 256) - 128));   // 1 stripe / 1.5 cm
+                    if (pattern === 'pin') v += 0.1 * smoothstep(2.5, 0.5, Math.abs((x % 128) - 64));
+                    if (pattern === 'check') v += 0.05 * smoothstep(3, 0.5, Math.abs((x % 256) - 128)) + 0.05 * smoothstep(3, 0.5, Math.abs((y % 256) - 128));
+                } else if (kind === 'cotton') {
+                    v = 0.93 + (noise(x / 4, y / 4, 128) - 0.5) * 0.04;
+                    if (pattern === 'stripe') v -= 0.16 * smoothstep(12, 9, Math.abs((x % 128) - 64));       // bengal stripe
+                    if (pattern === 'fine') v -= 0.08 * smoothstep(4.5, 2.5, Math.abs((x % 32) - 16));
+                } else if (kind === 'knit') {
+                    v = 0.9 + (noise(x / 8, y / 8, 64) - 0.5) * 0.06 + 0.03 * Math.cos(((x % 16) / 16 - 0.5) * Math.PI * 2);
+                } else {
+                    v = 0.92 + (noise(x / 16, y / 16, 32) - 0.5) * 0.03;
+                }
+                const c = clamp(Math.round(v * 255), 0, 255);
+                const o = (y * size + x) * 4;
+                data[o] = c; data[o + 1] = c; data[o + 2] = c; data[o + 3] = 255;
+            }
+        }
+        return dataTexture(data, size, false);
+    });
 }
 
 function linearToCss(c) {
@@ -226,62 +346,107 @@ function linearToCss(c) {
     return `rgb(${f(c[0])}, ${f(c[1])}, ${f(c[2])})`;
 }
 
+/** Tie silk print/weave; one tile = 6 cm of tie. */
 function tiePatternTexture(persona) {
-    const canvas = makeCanvas(256);
-    const ctx = canvas.getContext('2d');
-    const base = persona.clothing.tieColor;
-    ctx.fillStyle = linearToCss(base);
-    ctx.fillRect(0, 0, 256, 256);
-    const light = base.map(v => Math.min(1, v * 1.9 + 0.03));
-    const dark = base.map(v => v * 0.55);
-    if (persona.clothing.tiePattern === 1) {
-        ctx.strokeStyle = linearToCss(light);
-        ctx.lineWidth = 9;
-        for (let i = -256; i < 512; i += 48) {
-            ctx.beginPath();
-            ctx.moveTo(i, 0);
-            ctx.lineTo(i + 256, 256);
-            ctx.stroke();
-        }
-        ctx.strokeStyle = linearToCss(dark);
-        ctx.lineWidth = 3;
-        for (let i = -240; i < 512; i += 48) {
-            ctx.beginPath();
-            ctx.moveTo(i, 0);
-            ctx.lineTo(i + 256, 256);
-            ctx.stroke();
-        }
-    } else if (persona.clothing.tiePattern === 2) {
-        ctx.fillStyle = linearToCss(light);
-        for (let y = 0; y < 256; y += 32) {
-            for (let x = (y / 32) % 2 ? 16 : 0; x < 256; x += 32) {
-                ctx.beginPath();
-                ctx.arc(x + 8, y + 8, 3.5, 0, Math.PI * 2);
-                ctx.fill();
+    const cl = persona.clothing;
+    const key = 'tie:' + cl.tiePattern + ':' + cl.tieColor.map(v => v.toFixed(3)).join(',') + ':' + cl.tieAccent.map(v => v.toFixed(3)).join(',');
+    return cached(key, () => {
+        const size = 256;
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        const base = cl.tieColor;
+        ctx.fillStyle = linearToCss(base);
+        ctx.fillRect(0, 0, size, size);
+        const accent = cl.tieAccent;
+        const dark = base.map(v => v * 0.6);
+        ctx.save();
+        if (cl.tiePattern === 1) {
+            // Regimental repp stripes at 45 degrees.
+            ctx.translate(size / 2, size / 2);
+            ctx.rotate(-Math.PI / 4);
+            ctx.translate(-size, -size);
+            for (let i = 0; i < size * 2; i += 64) {
+                ctx.fillStyle = linearToCss(accent);
+                ctx.fillRect(i, 0, 14, size * 2);
+                ctx.fillStyle = linearToCss(dark);
+                ctx.fillRect(i + 20, 0, 4, size * 2);
+            }
+        } else if (cl.tiePattern === 2) {
+            // Small neat foulard dots.
+            ctx.fillStyle = linearToCss(accent);
+            for (let y = 0; y < size; y += 32) {
+                for (let x = (y / 32) % 2 ? 16 : 0; x < size; x += 32) {
+                    ctx.beginPath();
+                    ctx.arc(x + 8, y + 8, 3.2, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+            }
+        } else if (cl.tiePattern === 3) {
+            // Fine micro-check (woven), low contrast.
+            ctx.fillStyle = linearToCss(dark);
+            for (let i = 0; i < size; i += 8) {
+                ctx.globalAlpha = 0.35;
+                ctx.fillRect(i, 0, 3, size);
+                ctx.fillRect(0, i, size, 3);
             }
         }
-    }
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-    tex.anisotropy = 4;
-    return tex;
+        ctx.restore();
+        // Woven sheen variation.
+        const img = ctx.getImageData(0, 0, size, size);
+        for (let i = 0; i < img.data.length; i += 4) {
+            const y = (i / 4 / size) | 0;
+            const k = 0.94 + 0.06 * ((y & 1) ? 1 : 0);
+            img.data[i] *= k; img.data[i + 1] *= k; img.data[i + 2] *= k;
+        }
+        ctx.putImageData(img, 0, 0);
+        const tex = new THREE.CanvasTexture(canvas);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+        tex.anisotropy = 8;
+        return tex;
+    });
+}
+
+function tortoiseTexture() {
+    return cached('tortoise', () => {
+        const size = 256;
+        const noise = makeNoise(4242);
+        const data = new Uint8Array(size * size * 4);
+        for (let y = 0; y < size; y++) {
+            for (let x = 0; x < size; x++) {
+                let n = noise(x / 16, y / 8, 16) * 0.6 + noise(x / 8, y / 4, 32) * 0.4;
+                n = smoothstep(0.35, 0.75, n);
+                const o = (y * size + x) * 4;
+                data[o] = lerp(150, 28, n); data[o + 1] = lerp(92, 14, n); data[o + 2] = lerp(38, 8, n); data[o + 3] = 255;
+            }
+        }
+        return dataTexture(data, size, true);
+    });
 }
 
 // --------------------------------------------------------------- geometry
 
-/** Grid geometry from a (rows x cols) sampler: fn(i/rows, j/cols) -> Vector3. */
-function gridGeometry(rows, cols, fn, uvScale = [1, 1]) {
-    const pos = [];
-    const uv = [];
+/**
+ * Grid geometry from a sampler fn(u, v, outPoint) -> ao (or undefined = 1).
+ * UVs are derived from the final position by uvFn(p) -> [u, v] (metres).
+ */
+function gridGeometry(rows, cols, fn, uvFn, uvTile = 1) {
+    const pos = new Float32Array((rows + 1) * (cols + 1) * 3);
+    const col = new Float32Array((rows + 1) * (cols + 1) * 3);
+    const uv = new Float32Array((rows + 1) * (cols + 1) * 2);
     const idx = [];
     const p = new THREE.Vector3();
+    let k = 0;
     for (let i = 0; i <= rows; i++) {
         for (let j = 0; j <= cols; j++) {
-            const u = i / rows, v = j / cols;
-            fn(u, v, p);
-            pos.push(p.x, p.y, p.z);
-            uv.push(v * uvScale[0], u * uvScale[1]);
+            const ao = fn(i / rows, j / cols, p);
+            const a = ao === undefined ? 1 : clamp(ao, 0, 1);
+            pos[k * 3] = p.x; pos[k * 3 + 1] = p.y; pos[k * 3 + 2] = p.z;
+            col[k * 3] = a; col[k * 3 + 1] = a; col[k * 3 + 2] = a;
+            const t = uvFn(p);
+            uv[k * 2] = t[0] / uvTile; uv[k * 2 + 1] = t[1] / uvTile;
+            k++;
         }
     }
     for (let i = 0; i < rows; i++) {
@@ -291,11 +456,41 @@ function gridGeometry(rows, cols, fn, uvScale = [1, 1]) {
         }
     }
     const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
     g.setIndex(idx);
     g.computeVertexNormals();
     return g;
+}
+
+/** Ribbon from a polyline on a garment edge down (towards the axis) to the layer below. */
+function edgeStrip(points, torso, depth, aoTop = 0.9, aoBottom = 0.45) {
+    const n = points.length;
+    const pos = new Float32Array(n * 2 * 3);
+    const col = new Float32Array(n * 2 * 3);
+    const uv = new Float32Array(n * 2 * 2);
+    const idx = [];
+    for (let i = 0; i < n; i++) {
+        const p = points[i];
+        const s = torso.section(p.y);
+        const dx = p.x - torso.neck.cx, dz = p.z - s.cz;
+        const d = Math.hypot(dx, dz) || 1;
+        pos.set([p.x, p.y, p.z, p.x - dx / d * depth, p.y, p.z - dz / d * depth], i * 6);
+        col.set([aoTop, aoTop, aoTop, aoBottom, aoBottom, aoBottom], i * 6);
+        uv.set([i * 0.0004, 0, i * 0.0004, 0.004], i * 4);
+        if (i < n - 1) {
+            const a = i * 2;
+            idx.push(a, a + 1, a + 2, a + 2, a + 1, a + 3);
+        }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    g.setIndex(idx);
+    g.computeVertexNormals();
+    return fixWinding(g, torso);
 }
 
 function fixWinding(geometry, torso) {
@@ -303,7 +498,7 @@ function fixWinding(geometry, torso) {
     const pos = geometry.attributes.position;
     const nrm = geometry.attributes.normal;
     let score = 0;
-    for (let i = 0; i < pos.count; i += 7) {
+    for (let i = 0; i < pos.count; i += 3) {
         const dx = pos.getX(i) - torso.neck.cx;
         const s = torso.section(pos.getY(i));
         const dz = pos.getZ(i) - s.cz;
@@ -324,234 +519,784 @@ function fixWinding(geometry, torso) {
 
 function fabricMaterial(color, kind, opts = {}) {
     const linear = new THREE.Color(color[0], color[1], color[2]);
+    // Albedo map averages ~0.9: compensate so the requested colour is the mean.
+    const base = linear.clone().multiplyScalar(1 / 0.9);
     const m = new THREE.MeshPhysicalMaterial({
-        color: linear,
+        color: base,
         roughness: opts.roughness ?? 0.8,
         metalness: 0,
         sheen: opts.sheen ?? 0.7,
-        sheenRoughness: opts.sheenRoughness ?? 0.55,
-        sheenColor: linear.clone().lerp(new THREE.Color(1, 1, 1), 0.35),
-        specularIntensity: opts.specular ?? 0.35,
-        envMapIntensity: opts.env ?? 0.7,
+        sheenRoughness: opts.sheenRoughness ?? 0.5,
+        sheenColor: linear.clone().lerp(new THREE.Color(1, 1, 1), opts.sheenTint ?? 0.3),
+        specularIntensity: opts.specular ?? 0.3,
+        envMapIntensity: opts.env ?? 0.75,
+        vertexColors: true,
         side: THREE.DoubleSide
     });
     m.normalMap = fabricNormalTexture(kind);
-    m.normalScale = new THREE.Vector2(opts.normalScale ?? 0.35, opts.normalScale ?? 0.35);
+    const ns = opts.normalScale ?? 0.4;
+    m.normalScale = new THREE.Vector2(ns, ns);
+    m.map = fabricAlbedoTexture(kind, opts.pattern || 'plain');
+    m.userData.tile = FABRIC_TILE[kind];
     return m;
 }
 
+const cylUv = torso => p => {
+    const s = torso.section(p.y);
+    return [Math.atan2(p.x - torso.neck.cx, p.z - s.cz) * 0.17, p.y];
+};
+
 /**
- * Builds the clothed torso. Returns { group, torso, dispose }.
+ * Builds the clothed torso. Returns { group, torso, update(frame, t), dispose }.
+ * options.skinColor: linear THREE.Color of the face skin (for open necklines).
  */
-export function buildWardrobe(persona, neck, deformUniforms) {
+export function buildWardrobe(persona, neck, deformUniforms, options = {}) {
     const group = new THREE.Group();
     group.name = 'wardrobe';
     const torso = new TorsoModel(neck, persona);
     const cl = persona.clothing;
     const female = persona.female;
+    const rng = mulberry32(persona.seed ^ 0x51ab);
     const disposables = [];
-    const add = (geometry, material, name) => {
+    const uv = cylUv(torso);
+    const add = (geometry, material, name, opts = {}) => {
         const mesh = new THREE.Mesh(geometry, material);
         mesh.name = name;
-        mesh.castShadow = true;
+        mesh.castShadow = opts.cast !== false;
         mesh.receiveShadow = true;
+        if (opts.renderOrder) mesh.renderOrder = opts.renderOrder;
         group.add(mesh);
-        disposables.push(geometry, material);
-        if (material.normalMap) disposables.push(material.normalMap);
-        if (material.map) disposables.push(material.map);
+        disposables.push(geometry);
         return mesh;
     };
+    const ownMaterial = m => { disposables.push(m); return m; };
 
-    const yC = neck.y;                       // collar reference height (-0.10 m)
+    const cx = neck.cx;
     const yBottom = torso.yBottom;
-    const shirtCollar = !female || cl.collar === 'shirt';
-    const openNeck = cl.tie === 'open' || (female && cl.collar !== 'shirt');
-    const yGorge = yC - 0.03;                 // where lapels meet the jacket collar
-    const yButton = female ? -0.35 : -0.41;
-    const gorgeHalf = neck.a + (female ? 0.012 : openNeck ? 0.03 : 0.022);
-    const openHalf = y => {
-        if (y >= yGorge) return gorgeHalf;
-        if (y <= yButton) return 0.0;
-        const u = (yGorge - y) / (yGorge - yButton);
-        return gorgeHalf * (1 - u);
+    const S = torso.shoulder;
+    const kx = S / 0.234;                              // horizontal scale of tailoring
+    const nA = neck.a;
+
+    // ---- What is worn.
+    const top = female ? cl.collar : 'shirt';          // shirt | blouse | crew
+    const tie = !female && cl.tie === 'tie';
+    const openShirt = top === 'shirt' && !tie;
+    const lapels = cl.lapel;
+    const breakY = female ? -0.4 : -0.5;
+
+    // ---- Shirt collar heights (front/back of band; collar is higher behind).
+    const lift = female ? 0.006 : 0;
+    const band = {
+        fb: -0.163 + lift, ft: -0.13 + lift,
+        bb: -0.127 + lift, bt: -0.093 + lift
+    };
+    const hb = phi => (1 - Math.cos(phi)) / 2;
+    const bandBottom = phi => lerp(band.fb, band.bb, Math.pow(hb(phi), 0.8));
+    const bandTop = phi => lerp(band.ft, band.bt, Math.pow(hb(phi), 0.65)) - (openShirt ? 0.016 * Math.pow(Math.max(0, Math.cos(phi)), 3) : 0);
+    const bandR = (y, phi, extra = 0) => torso.neckRadius(y, phi) + 0.0026 + extra;
+    const bandPoint = (y, phi, extra, out) => {
+        const r = bandR(y, phi, extra);
+        out.set(cx + Math.sin(phi) * r, y, neck.cz + Math.cos(phi) * r);
+        return out;
     };
 
-    // ---- Skin of the lower neck / upper chest visible in open necklines.
-    if (openNeck) {
-        const st = persona.skin.base;
-        const chestMat = new THREE.MeshPhysicalMaterial({
-            color: new THREE.Color(st[0] * 0.95, st[1] * 0.86, st[2] * 0.83),
-            roughness: 0.55, sheen: 0.3, sheenColor: new THREE.Color(0.3, 0.2, 0.18), envMapIntensity: 0.6
-        });
-        add(fixWinding(gridGeometry(16, 24, (u, v, p) => {
-            const y = yC - 0.004 - u * 0.15;
-            torso.point(y, (v - 0.5) * 2.2, -0.001, p);
-        }), torso), chestMat, 'chest-skin');
+    // ---- Jacket opening (lapel roll line) as half-width in front projection.
+    const gorgeY = -0.17;
+    const rollTopX = nA + 0.017;                       // roll line meets the collar near the neck
+    const rollX = y => {
+        if (!lapels && female) {
+            // Collarless blazer: soft curve from the neck side to the top button.
+            const u = clamp((-0.128 - y) / (-0.128 - breakY), 0, 1);
+            return (nA + 0.022) * Math.pow(1 - u, 0.62) * (1 - 0.1 * Math.sin(u * Math.PI));
+        }
+        const gx = (nA + 0.0) * (female ? 1.04 : 1.0);
+        if (y >= gorgeY) return gx + (rollTopX - gx) * smoothstep(gorgeY, -0.128, y);
+        return gx * Math.pow(clamp((y - breakY) / (gorgeY - breakY), 0, 1), 0.85);
+    };
+    // Notch lapel outline: gorge G0 on the roll line, notch N on the gorge seam
+    // G0 -> C (collar point), lapel peak P, widest point W, break point B.
+    const G0 = { x: rollX(gorgeY), y: gorgeY };
+    const C = { x: G0.x + 0.053 * kx, y: gorgeY - 0.0055 };
+    const nT = 0.62;
+    const N = { x: lerp(G0.x, C.x, nT), y: lerp(G0.y, C.y, nT) };
+    const P = { x: N.x + 0.03 * kx, y: N.y - 0.027 };
+    const Wd = { x: P.x + 0.011 * kx, y: -0.25 };
+    const B = { x: 0, y: breakY };
+    const lapelOuterX = y => {
+        if (y > P.y) return N.x + (P.x - N.x) * clamp((N.y - y) / (N.y - P.y), 0, 1);
+        if (y > Wd.y) return P.x + (Wd.x - P.x) * Math.sin(((P.y - y) / (P.y - Wd.y)) * Math.PI / 2);
+        return Wd.x * clamp((y - breakY) / (Wd.y - breakY), 0, 1);
+    };
+    // Boundary curves of the lapel in front projection (for a Coons patch).
+    const lapelTop = v => {
+        const lenA = Math.hypot(N.x - G0.x, N.y - G0.y), lenB = Math.hypot(P.x - N.x, P.y - N.y);
+        const d = v * (lenA + lenB);
+        if (d <= lenA) { const t = d / lenA; return { x: lerp(G0.x, N.x, t), y: lerp(G0.y, N.y, t) + 0.0006 }; }
+        const t = (d - lenA) / lenB;
+        return { x: lerp(N.x, P.x, t), y: lerp(N.y, P.y, t) };
+    };
+    const lapelInner = u => { const y = lerp(G0.y, B.y, u); return { x: rollX(y), y }; };
+    const lapelOuter = u => {
+        // P -> W (belly) -> B, parametrised by height.
+        const y = lerp(P.y, B.y, u);
+        return { x: lapelOuterX(y), y };
+    };
+
+    // ---- Tie knot (needed early: collar points ride over it).
+    const knot = tie ? {
+        top: band.ft - 0.0005,
+        h: 0.043 + rng() * 0.006,
+        wTop: 0.0235 + rng() * 0.003,
+        wBot: 0.012,
+        lean: (rng() - 0.5) * 0.004
+    } : null;
+    const frontZ = y => torso.point(y, 0, 0, new THREE.Vector3()).z;
+    const bandFrontZ = y => neck.cz + bandR(y, 0, 0.001);
+    const knotBaseZ = y => Math.max(frontZ(y) + 0.002, y > band.fb - 0.004 ? bandFrontZ(y) : -1);
+    const knotDepth = (u, w) => (0.0145 + 0.0045 * Math.sin(u * Math.PI * 0.9)) * Math.pow(Math.max(0, 1 - Math.pow(Math.abs(w), 2.4)), 0.55);
+    const knotZ = (x, y) => {
+        if (!knot) return -Infinity;
+        const u = (knot.top - y) / knot.h;
+        if (u < 0 || u > 1) return -Infinity;
+        const hw = lerp(knot.wTop, knot.wBot, Math.pow(u, 0.9));
+        const w = (x - knot.lean * u) / hw;
+        if (Math.abs(w) >= 1) return -Infinity;
+        return knotBaseZ(y) + knotDepth(u, w);
+    };
+
+    // ================================================================ SKIN
+    if (openShirt || top === 'blouse') {
+        const sc = options.skinColor
+            ? options.skinColor.clone()
+            : new THREE.Color(persona.skin.base[0] * 0.8, persona.skin.base[1] * 0.72, persona.skin.base[2] * 0.68);
+        const chestMat = ownMaterial(new THREE.MeshPhysicalMaterial({
+            color: sc.multiplyScalar(0.8), roughness: 0.5, sheen: 0.25, sheenColor: new THREE.Color(0.35, 0.22, 0.18),
+            specularIntensity: 0.35, envMapIntensity: 0.55, vertexColors: true
+        }));
+        const vDepth = top === 'blouse' ? -0.225 : -0.2;
+        add(fixWinding(gridGeometry(22, 30, (u, v, p) => {
+            const y = -0.13 - u * 0.12;
+            const phi = (v - 0.5) * 2.4;
+            // Stay just inside the baked neck where it exists (no visible seam).
+            torso.point(y, phi, -0.0014 - 0.0035 * smoothstep(-0.172, -0.14, y), p);
+            // Sternal notch and collarbone hint as AO.
+            const x = p.x - cx;
+            const notch = gauss(x / 0.012, 1) * gauss((y + 0.165) / 0.012, 1);
+            const clav = gauss((y - (-0.172 - Math.abs(x) * 0.12)) / 0.006, 1) * smoothstep(0.02, 0.05, Math.abs(x));
+            const neckline = smoothstep(vDepth + 0.04, vDepth, y);
+            return 1 - 0.25 * notch - 0.1 * clav - 0.35 * neckline;
+        }, uv), torso), chestMat, 'chest-skin', { cast: false });
     }
 
-    // ---- Shirt / blouse front, visible inside the jacket opening.
-    const shirtMat = fabricMaterial(cl.shirt, female ? 'silk' : 'oxford', {
-        roughness: female ? 0.5 : 0.64, sheen: female ? 0.6 : 0.35, normalScale: female ? 0.15 : 0.22, env: 0.8
-    });
-    const necklineDepth = !openNeck ? 0 : female && cl.collar === 'crew' ? 0.012 : 0.04;
-    const shirtTop = yC - 0.012;
-    add(fixWinding(gridGeometry(30, 30, (u, v, p) => {
-        const y0 = shirtTop - u * (shirtTop - yBottom);
-        const edge = torso.phiForX(y0, openHalf(y0) + 0.02, 0.004) + 0.25;
-        const phi = (v - 0.5) * 2 * edge;
-        // Open necklines dip in the centre (V / scoop).
-        const dip = necklineDepth * Math.pow(Math.max(0, Math.cos(phi * 1.7)), 2) * (1 - u) * (1 - u);
-        torso.point(y0 - dip * (1 - u), phi, 0.003, p);
-    }, [6, 8]), torso), shirtMat, 'shirt');
-
-    // ---- Shirt collar: band conforming to the neck + fold-down leaves.
-    if (shirtCollar) {
-        const gap = openNeck ? 0.38 : 0.11;
-        const bandBottom = phi => yC - 0.024 + 0.008 * Math.max(0, -Math.cos(phi));
-        const bandTop = phi => yC + 0.012 + 0.008 * Math.max(0, -Math.cos(phi)) - (openNeck ? 0.012 * Math.max(0, Math.cos(phi)) : 0);
-        add(fixWinding(gridGeometry(6, 48, (u, v, p) => {
-            const phi = gap + v * (Math.PI * 2 - 2 * gap);
-            const y = bandBottom(phi) + (bandTop(phi) - bandBottom(phi)) * u;
-            torso.point(y, phi, 0.003 + 0.001 * (1 - u), p);
-        }, [10, 1]), torso), shirtMat, 'collar-band');
-        add(fixWinding(gridGeometry(8, 48, (u, v, p) => {
-            const phi = gap * 0.8 + v * (Math.PI * 2 - 1.6 * gap);
-            const front = Math.pow(Math.max(0, Math.cos(phi)), 4);
-            const top = bandTop(phi) + 0.0015;
-            const drop = 0.026 + 0.03 * front * (openNeck ? 0.75 : 1);
-            const y = top - u * drop;
-            // Collar points spread slightly outwards and lie on the shirt/jacket.
-            const spread = Math.sign(Math.sin(phi)) * front * u * (openNeck ? 0.12 : 0.07);
-            const p0 = torso.point(y, phi + spread, 0.0045 + u * 0.0025 + front * u * 0.002, p);
-            return p0;
-        }, [10, 1]), torso), shirtMat, 'collar-leaves');
-    }
-
-    // ---- Tie (knot under the collar points, blade down the placket).
-    if (cl.tie === 'tie') {
-        const tieMat = fabricMaterial(cl.tieColor, 'silk', { roughness: 0.36, sheen: 0.9, sheenRoughness: 0.35, normalScale: 0.12, specular: 0.6, env: 1.0 });
-        tieMat.map = tiePatternTexture(persona);
-        tieMat.color.set(0xffffff);
-        const frontZ = y => torso.point(y, 0, 0.003, new THREE.Vector3()).z;
-        const knotTop = yC + 0.006;
-        add(gridGeometry(8, 16, (u, v, p) => {
-            const w = 0.019 - u * 0.007;
-            const x = (v - 0.5) * 2 * w;
-            const y = knotTop - u * 0.032;
-            const bulge = Math.cos((v - 0.5) * Math.PI) * 0.007 * (1 - u * 0.3);
-            p.set(neck.cx + x, y, frontZ(y) + 0.006 + bulge);
-        }, [1, 1]), tieMat, 'tie-knot');
-        add(gridGeometry(30, 8, (u, v, p) => {
-            const y = knotTop - 0.028 - u * 0.42;
-            const w = 0.016 + u * 0.028;
-            const x = (v - 0.5) * 2 * w;
-            const z = frontZ(y) + 0.006 + Math.cos((v - 0.5) * Math.PI) * 0.003;
-            p.set(neck.cx + x, y, z);
-        }, [1, 3]), tieMat, 'tie-blade');
-    }
-
-    // ---- Jacket body with collar at the back of the neck.
-    const jacketMat = fabricMaterial(cl.suit, 'twill', { roughness: 0.82, sheen: 0.85, normalScale: 0.4 });
-    const jacketTop = phi => yC - 0.014 + 0.012 * Math.max(0, -Math.cos(phi));
-    add(fixWinding(gridGeometry(44, 72, (u, v, p) => {
-        // Rows run from the jacket's top edge down; columns around the body
-        // excluding the front opening.
-        const yProbe = yC - 0.02 - u * (yC - 0.02 - yBottom);
-        const edge = torso.phiForX(yProbe, openHalf(yProbe), 0.012);
-        const phi = edge + v * (Math.PI * 2 - 2 * edge);
-        const top = jacketTop(phi);
-        const y = top - u * (top - yBottom);
-        const stand = 0.003 * (1 - smoothstep(0, 0.06, u)) * Math.max(0, -Math.cos(phi));
-        torso.point(y, phi, 0.012 + stand, p);
-    }, [10, 6]), torso), jacketMat, 'jacket');
-
-    // ---- Lapels: folded strips along the opening with a notch.
-    if (cl.lapel) {
-        const notchY = yGorge - 0.055;
-        for (const side of [-1, 1]) {
-            add(fixWinding(gridGeometry(34, 6, (u, v, p) => {
-                const y = yGorge + 0.012 - u * (yGorge + 0.012 - (yButton + 0.01));
-                const half = openHalf(Math.min(y, yGorge));
-                let w;
-                if (y > notchY) w = 0.022 + (yGorge + 0.012 - y) * 0.25;            // collar part
-                else w = 0.03 + 0.045 * smoothstep(notchY, notchY - 0.02, y) * (1 - smoothstep(notchY - 0.06, yButton, y));
-                if (Math.abs(y - notchY) < 0.005) w *= 0.5;                          // notch
-                const phiIn = torso.phiForX(y, half, 0.012);
-                const phiOut = torso.phiForX(y, half + w, 0.012);
-                const phi = side * (phiIn + v * (phiOut - phiIn));
-                const roll = 0.004 + 0.004 * Math.sin(v * Math.PI) * (1 - u * 0.6);
-                torso.point(y, phi, 0.013 + roll, p);
-            }, [1, 4]), torso), jacketMat, 'lapel');
+    // ================================================================ SHIRT / TOP
+    const shirtPattern = female ? 'plain' : pickPattern(rng, [['plain', 5], ['fine', 2], ['stripe', 1.2]]);
+    const shirtMat = ownMaterial(fabricMaterial(cl.shirt, top === 'crew' ? 'knit' : top === 'blouse' ? 'satin' : 'cotton', {
+        roughness: top === 'blouse' ? 0.42 : top === 'crew' ? 0.88 : 0.62,
+        sheen: top === 'crew' ? 0.8 : top === 'blouse' ? 0.45 : 0.3,
+        sheenRoughness: top === 'blouse' ? 0.3 : 0.6,
+        specular: top === 'blouse' ? 0.55 : 0.3,
+        normalScale: top === 'crew' ? 0.55 : top === 'blouse' ? 0.25 : 0.32,
+        env: 0.8,
+        pattern: shirtPattern
+    }));
+    const shirtTile = shirtMat.userData.tile;
+    // Open fronts (V of an open shirt or blouse): half-width of the opening.
+    const vOpen = y => {
+        if (openShirt) return 0.025 * smoothstep(-0.2, -0.15, y) + 0.004;
+        if (top === 'blouse') return (nA + 0.006) * smoothstep(-0.228, -0.125, y);
+        return 0;
+    };
+    const crewTop = phi => lerp(-0.152, -0.12, Math.pow(hb(phi), 0.7));
+    {
+        // Front panel(s) inside the jacket; sides reach under the collar.
+        const halves = vOpen(-0.15) > 0 ? [-1, 1] : [0];
+        for (const side of halves) {
+            add(fixWinding(gridGeometry(56, 48, (u, v, p) => {
+                // Columns: phi from the opening edge (or centre) to the side.
+                let phiIn, phiOut;
+                const yProbe = lerp(-0.12, yBottom, u);
+                if (side === 0) { phiIn = -1.9; phiOut = 1.9; } else {
+                    phiIn = torso.phiForX(yProbe, vOpen(yProbe), 0.002) - (yProbe < -0.215 ? 0.08 : 0);
+                    phiOut = 1.9;
+                }
+                const phi0 = lerp(phiIn, phiOut, v);
+                const phi = side === 0 ? phi0 : phi0 * side;
+                const topY = top === 'crew' ? crewTop(phi) : top === 'blouse' ? lerp(-0.125, -0.12, hb(phi)) : bandBottom(phi) + 0.004;
+                const y = lerp(topY, yBottom, Math.pow(u, 1.15));
+                const x = Math.abs(Math.sin(phi)) * 0.1;
+                // Gentle drape folds below the opening, slight blousing near the waist seam.
+                let off = 0.0015 + (top === 'blouse' ? 0.002 : 0);
+                const fold = Math.sin(phi * 18 + y * 30) * 0.0006 * smoothstep(-0.18, -0.35, y);
+                off += fold;
+                if (top === 'blouse') off += 0.0018 * Math.sin(phi * 9 + 1.3) * smoothstep(-0.16, -0.3, y);
+                if (top === 'crew') off += 0.0012 * smoothstep(0.004, 0, Math.abs(y - topY)) ;
+                torso.point(y, phi, off, p);
+                // AO: under the collar band, along the jacket opening, beside the tie.
+                let ao = 1;
+                const X = Math.abs(p.x - cx);
+                const dJacket = rollX(y) - X;
+                ao *= 1 - 0.45 * Math.exp(-Math.max(0, dJacket) / 0.009);
+                if (top === 'shirt') ao *= 1 - 0.35 * Math.exp(-Math.max(0, bandBottom(phi) - y) / 0.006);
+                if (tie) {
+                    const tw = tieHalfWidth(y);
+                    ao *= 1 - 0.4 * Math.exp(-Math.max(0, X - tw) / 0.006);
+                }
+                if (side !== 0) ao *= 1 - 0.3 * Math.exp(-Math.max(0, X - vOpen(y)) / 0.004);
+                return ao * (1 - 0.15 * smoothstep(0.08, 0.16, x));
+            }, uv, shirtTile), torso), shirtMat, 'shirt');
+        }
+        if (top === 'crew') {
+            // Ribbed neckband.
+            add(fixWinding(gridGeometry(4, 72, (u, v, p) => {
+                const phi = (v - 0.5) * 2 * Math.PI;
+                const y = crewTop(phi) - u * 0.011;
+                torso.point(y, phi, 0.0028 + 0.0012 * Math.sin(u * Math.PI), p);
+                return 0.85 + 0.15 * Math.sin(u * Math.PI);
+            }, uv, shirtTile), torso), shirtMat, 'neckband');
+        }
+        if (openShirt) {
+            // Placket edges of the open front, slightly rolled outwards.
+            for (const side of [-1, 1]) {
+                const pts = [];
+                for (let i = 0; i <= 40; i++) {
+                    const y = lerp(bandBottom(0.42) + 0.002, -0.215, i / 40);
+                    const phi = side * torso.phiForX(y, vOpen(y), 0.002);
+                    pts.push(torso.point(y, phi, 0.0042, new THREE.Vector3()));
+                }
+                add(edgeStrip(pts, torso, 0.0032, 0.82, 0.5), shirtMat, 'placket-edge');
+            }
+        }
+        if (top === 'blouse') {
+            // Turned V edge with facing (visible thickness).
+            for (const side of [-1, 1]) {
+                const pts = [];
+                for (let i = 0; i <= 40; i++) {
+                    const y = lerp(-0.124, -0.226, i / 40);
+                    const phi = side * torso.phiForX(y, vOpen(y), 0.004);
+                    pts.push(torso.point(y, phi, 0.0045, new THREE.Vector3()));
+                }
+                add(edgeStrip(pts, torso, 0.0035, 0.75, 0.45), shirtMat, 'blouse-edge');
+            }
         }
     }
 
-    // ---- Party pin on the wearer's left lapel.
-    if (cl.pin && cl.lapel) {
-        const pinMat = new THREE.MeshPhysicalMaterial({ color: new THREE.Color(...cl.accent), metalness: 0.6, roughness: 0.3, clearcoat: 1 });
-        const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.0045, 0.0045, 0.0015, 20), pinMat);
-        const y = yGorge - 0.09;
-        const phi = torso.phiForX(y, openHalf(y) + 0.035, 0.012);
-        pin.position.copy(torso.point(y, phi, 0.02, new THREE.Vector3()));
-        pin.rotation.x = Math.PI / 2;
-        pin.castShadow = true;
-        group.add(pin);
-        disposables.push(pin.geometry, pinMat);
+    // ---- Collar band + fall with spread points (shirts).
+    if (top === 'shirt') {
+        const gap = openShirt ? 0.42 : 0.003;
+        add(fixWinding(gridGeometry(10, 80, (u, v, p) => {
+            const phi = gap + v * (Math.PI * 2 - 2 * gap);
+            const y = lerp(bandBottom(phi), bandTop(phi), u);
+            // Slight cone: band hugs at the top, sits off the neck at the bottom.
+            // Open collars: the unbuttoned band ends lean away from the neck.
+            const flare = openShirt ? 0.007 * Math.pow(Math.max(0, Math.cos(phi)), 4) * u : 0;
+            bandPoint(y, phi, 0.0012 * (1 - u) + 0.0006 * Math.sin(u * Math.PI) + flare, p);
+            return 0.8 + 0.2 * u;
+        }, uv, shirtTile), torso), shirtMat, 'collar-band');
+        // Top button of the band (open shirts show it, closed ones hide it under the knot).
+        const phi0 = openShirt ? 0.4 : 0.13;
+        const tipX = openShirt ? 0.08 * kx : 0.053 * kx;
+        const tipY = openShirt ? -0.194 : -0.19;
+        for (const side of [-1, 1]) {
+            const phiTip = torso.phiForX(tipY, tipX, 0.006);
+            const edgePts = [];
+            const frontPts = [];
+            const rows = 14, cols = 56;
+            const fallPoint = (t, v, p) => {
+                const phiBase = phi0 + (Math.PI - phi0) * v;
+                const foldY = bandTop(phiBase) + 0.0018;
+                const dropFront = foldY - tipY;
+                const drop = lerp(dropFront, foldY - bandBottom(phiBase) + 0.004, smoothstep(0, 0.4, v));
+                const shear = (phiTip - phi0) * (1 - smoothstep(0, 0.38, v));
+                const y = foldY - t * drop;
+                const phi = (phiBase + t * shear) * side;
+                const front = 1 - smoothstep(0, 0.35, v);
+                const base = Math.max(bandR(y, phi, 0.0024), torso.radius(y, phi) + 0.0024);
+                const r = base + 0.0006 * t + 0.0012 * Math.sin(Math.PI * Math.min(1, t * 1.2)) + 0.0015 * front * t * t;
+                p.set(cx + Math.sin(phi) * r, y, neck.cz + Math.cos(phi) * r);
+                if (y < -0.118) {
+                    // Over the shirt front the centre is the torso section centre.
+                    const s = torso.section(y);
+                    const rr = Math.max(base, torso.radius(y, phi) + 0.0026) + (r - base);
+                    const q = new THREE.Vector3(cx + Math.sin(phi) * rr, y, s.cz + Math.cos(phi) * rr);
+                    if (q.z > p.z) p.copy(q);
+                }
+                const kz = knotZ(p.x - cx, p.y);
+                if (kz > p.z - 0.0018) p.z = kz + 0.0018;
+                // Collar points under the jacket collar get darker toward the shoulders.
+                return (1 - 0.3 * smoothstep(0.35, 1, t) * smoothstep(0.2, 0.45, v)) * (0.88 + 0.12 * (1 - t));
+            };
+            add(fixWinding(gridGeometry(rows, cols, (u, v, p) => fallPoint(u, v, p), uv, shirtTile), torso), shirtMat, 'collar-fall');
+            for (let j = 0; j <= cols; j++) { const q = new THREE.Vector3(); fallPoint(1, j / cols, q); edgePts.push(q); }
+            for (let i = 0; i <= rows; i++) { const q = new THREE.Vector3(); fallPoint(i / rows, 0, q); frontPts.push(q); }
+            add(edgeStrip(edgePts.slice(0, Math.round(cols * 0.6)), torso, 0.0028, 0.9, 0.5), shirtMat, 'collar-edge');
+            add(edgeStrip(frontPts, torso, 0.0028, 0.9, 0.72), shirtMat, 'collar-front-edge');
+        }
+        if (openShirt) {
+            // Placket buttons.
+            const btnMat = ownMaterial(new THREE.MeshPhysicalMaterial({ color: new THREE.Color(...cl.shirt).multiplyScalar(0.92), roughness: 0.25, clearcoat: 0.6 }));
+            const geo = new THREE.CylinderGeometry(0.0046, 0.0046, 0.0016, 18);
+            disposables.push(geo);
+            for (const y of [-0.235, -0.33]) {
+                const b = new THREE.Mesh(geo, btnMat);
+                const pz = torso.point(y, 0, 0.0035, new THREE.Vector3());
+                b.position.set(cx + 0.006, y, pz.z);
+                b.rotation.x = Math.PI / 2;
+                group.add(b);
+            }
+        }
     }
 
-    // ---- Necklace (pearls / gold chain) on open necklines.
-    if (cl.necklace && openNeck) {
-        const rng = mulberry32(persona.seed ^ 0x77aa);
+    // ================================================================ TIE
+    function tieHalfWidth(y) {
+        if (!knot) return 0;
+        const yt = knot.top - knot.h;
+        if (y > yt) return lerp(knot.wTop, knot.wBot, clamp((knot.top - y) / knot.h, 0, 1));
+        return Math.min(0.043, 0.0118 + (yt - y) * 0.078);
+    }
+    if (tie) {
+        const tieMat = ownMaterial(fabricMaterial([1, 1, 1], 'silk', {
+            roughness: 0.34, sheen: 0.55, sheenRoughness: 0.32, sheenTint: 0.5, normalScale: 0.18, specular: 0.65, env: 1.0
+        }));
+        tieMat.map = tiePatternTexture(persona);
+        tieMat.color.set(0xffffff);
+        tieMat.sheenColor.setRGB(...cl.tieColor.map(v => Math.min(1, v * 1.6 + 0.08)));
+        const k = knot;
+        const knotTileU = 0.06;
+        // Knot: wrapped band seen as an inverted trapezoid with a diagonal fold.
+        add(gridGeometry(22, 26, (u, v, p) => {
+            const w = (v - 0.5) * 2;
+            const hw = lerp(k.wTop, k.wBot, Math.pow(u, 0.9));
+            const y = k.top - u * k.h;
+            const x = w * hw + k.lean * u;
+            let z = knotBaseZ(y) + knotDepth(u, w);
+            // Diagonal crease where the front band wraps over itself.
+            const crease = w - (0.55 - 1.1 * u);
+            z -= 0.0011 * gauss(crease, 0.12) * (1 - Math.abs(w)) ;
+            z += 0.0006 * Math.sin(u * 9 + w * 3);
+            p.set(cx + x, y, z);
+            return (1 - 0.3 * Math.exp(-u / 0.08)) * (1 - 0.25 * Math.pow(Math.abs(w), 3)) * (1 - 0.15 * gauss(crease, 0.08));
+        }, p => [(p.x - cx) * 0.7 + (p.y - k.top) * 0.7, (p.y - k.top) * 0.7 - (p.x - cx) * 0.7], knotTileU), tieMat, 'tie-knot');
+        // Blade with dimple below the knot, rolled edges.
+        const yt = k.top - k.h + 0.005;
+        const sway = (rng() - 0.5) * 0.008;
+        const bladeAt = (u, v, p) => {
+            const y = yt - u * (yt - (yBottom + 0.05));
+            const dist = yt - y;
+            const hw = tieHalfWidth(y);
+            const w = (v - 0.5) * 2;
+            const aw = Math.abs(w);
+            const xc = k.lean + sway * smoothstep(0.02, 0.3, dist);
+            let z = frontZ(y) + 0.0032 + 0.011 * Math.exp(-dist / 0.05);
+            z = Math.max(z, knotBaseZ(Math.min(y, k.top)) + 0.004 * Math.exp(-dist / 0.02));
+            z += 0.0028 * (1 - w * w);
+            // Dimple: centre crease with raised folds either side, fading down.
+            const dim = Math.exp(-dist / 0.024);
+            z -= 0.0042 * dim * gauss(w, 0.2);
+            z += 0.0014 * dim * gauss(aw - 0.5, 0.2);
+            // Edges roll back towards the shirt (visible thickness).
+            if (aw > 0.86) z -= 0.004 * Math.pow((aw - 0.86) / 0.14, 2);
+            const x = xc + w * hw * (aw > 0.86 ? 1 - 0.04 * (aw - 0.86) / 0.14 : 1);
+            p.set(cx + x, y, z);
+            return (1 - 0.5 * Math.exp(-dist / 0.012)) * (1 - 0.28 * dim * gauss(w, 0.18)) * (1 - 0.2 * Math.pow(aw, 6));
+        };
+        add(gridGeometry(60, 24, bladeAt, p => [p.x - cx, p.y], 0.06), tieMat, 'tie-blade');
+    }
+
+    // ================================================================ JACKET
+    const jacketPattern = pickPattern(rng, female ? [['plain', 6], ['check', 0.6]] : [['plain', 6], ['pin', 1], ['chalk', 0.7], ['check', 0.5]]);
+    const jacketMat = ownMaterial(fabricMaterial(cl.suit, 'wool', {
+        roughness: 0.82, sheen: 0.9, sheenRoughness: 0.45, sheenTint: 0.28, normalScale: 0.35, specular: 0.22, env: 0.7,
+        pattern: jacketPattern
+    }));
+    const jTile = jacketMat.userData.tile;
+    const yA = torso.yAcromion;
+    const Sb = torso.bodyShoulder;
+    // Collar outer edge (y as function of |phi|), used for AO on the shoulders.
+    const phiC = torso.phiForX(C.y, C.x, JACKET_OFFSET);
+    const phiF0 = torso.phiForX(gorgeY, rollX(gorgeY), JACKET_OFFSET);
+    const collarDrop = top === 'shirt' ? 0 : 0.012;
+    const collarFoldBack = band.bt - 0.021 - collarDrop;
+    const collarFoldSide = lerp(band.ft, band.bt, 0.64) - 0.015 - collarDrop;
+    const collarOuterSide = torso.yTrap - 0.011;
+    const collarOuterY = v => v < 0.3 ? lerp(C.y, collarOuterSide, smoothstep(0, 0.3, v)) : lerp(collarOuterSide, collarFoldBack - 0.041, smoothstep(0.3, 1, v));
+    const collarFoldY = v => v < 0.22 ? lerp(gorgeY, collarFoldSide, smoothstep(0, 0.22, v)) : lerp(collarFoldSide, collarFoldBack, smoothstep(0.22, 1, v));
+    const phiToV = (phiAbs, phiStart) => clamp((phiAbs - phiStart) / (Math.PI - phiStart), 0, 1);
+
+    // Jacket surface offset: padding at the shoulder, armhole seam and sleeve head,
+    // hollow below the collarbone, faint drape.
+    const jacketOffset = (y, phi) => {
+        const sp = Math.abs(Math.sin(phi));
+        const front = Math.max(0, Math.cos(phi));
+        let off = JACKET_OFFSET;
+        // Padded, slightly roped shoulder: square corner over the sleeve head.
+        off += 0.0045 * smoothstep(0.7, 1, sp) * gauss((y - (yA - 0.015)) / 0.045, 1);
+        off += 0.0055 * smoothstep(0.88, 1, sp) * gauss((y - (yA + 0.002)) / 0.022, 1);
+        const pt = torso.point(y, phi, 0, tmpV);
+        const X = Math.abs(pt.x - cx);
+        // Armhole seam runs down from the shoulder point, curving inwards.
+        const t = clamp((yA - y) / 0.2, 0, 1);
+        const seamX = Sb - 0.026 - 0.02 * t * t;
+        if (y < yA + 0.01) {
+            off -= 0.0009 * gauss((X - seamX) / 0.0022, 1) * front;
+            off += 0.0022 * gauss((X - seamX - 0.012) / 0.01, 1) * smoothstep(yA + 0.01, yA - 0.03, y) * (1 - t) * front;
+        }
+        // Hollow between chest and sleeve head.
+        off -= 0.003 * gauss((X - (seamX - 0.035)) / 0.028, 1) * gauss((y - (yA - 0.085)) / 0.05, 1) * front;
+        // Chest drape and a few soft diagonal wrinkles towards the button.
+        off += 0.0014 * gauss((X - (0.09 * kx)) / 0.05, 1) * smoothstep(-0.18, -0.3, y) * front;
+        off += 0.0005 * Math.sin(X * 140 - y * 70) * smoothstep(-0.25, -0.4, y) * smoothstep(0.05, 0.12, X) * front;
+        off += 0.00035 * Math.sin(phi * 23 + y * 41) + 0.00025 * Math.sin(phi * 47 - y * 63);
+        return off;
+    };
+    const tmpV = new THREE.Vector3();
+    const jacketPoint = (y, phi, extra, out) => torso.point(y, phi, jacketOffset(y, phi) + extra, out);
+
+    {
+        const rows = 90, cols = 150;
+        add(fixWinding(gridGeometry(rows, cols, (u, v, p) => {
+            let y = lerp(-0.12, yBottom, u);
+            let phi = 0;
+            for (let it = 0; it < 3; it++) {
+                const edge = torso.phiForX(y, Math.max(0, rollX(y) - 0.003), JACKET_OFFSET);
+                phi = edge + v * (Math.PI * 2 - 2 * edge);
+                const vv = phiToV(Math.abs(Math.atan2(Math.sin(phi), Math.cos(phi))), phiF0);
+                const topY = lapels ? collarFoldY(vv) - 0.001 : lerp(-0.128, -0.125, hb(phi));
+                y = lerp(Math.min(topY, -0.105), yBottom, u);
+            }
+            jacketPoint(y, phi, 0, p);
+            // AO: beside the lapel edge and below the collar edge, armpit crease.
+            const X = Math.abs(p.x - cx);
+            let ao = 1;
+            if (lapels && y < N.y + 0.004) {
+                const e = X - lapelOuterX(y);
+                if (e > -0.002) ao *= 1 - 0.5 * Math.exp(-Math.max(0, e) / 0.0045);
+            }
+            if (lapels) {
+                const pa = Math.abs(Math.atan2(Math.sin(phi), Math.cos(phi)));
+                const cv = phiToV(pa, phiC);
+                if (pa > phiC - 0.05) ao *= 1 - 0.42 * Math.exp(-Math.max(0, collarOuterY(cv) - y) / 0.006);
+            } else {
+                ao *= 1 - 0.3 * Math.exp(-Math.max(0, X - rollX(y)) / 0.005);
+            }
+            const sp = Math.abs(Math.sin(phi));
+            ao *= 1 - 0.35 * smoothstep(0.9, 1, sp) * smoothstep(yA - 0.1, yA - 0.2, y);
+            ao *= 1 - 0.18 * smoothstep(0.55, 0.95, Math.abs(Math.cos(phi))) * (Math.cos(phi) < 0 ? 1 : 0);
+            return ao;
+        }, uv, jTile), torso), jacketMat, 'jacket');
+    }
+
+    if (lapels) {
+        // ---- Lapels: Coons patch between roll line, gorge/notch edge and outer edge.
+        for (const side of [-1, 1]) {
+            const rows = 80, cols = 26;
+            const yClip = yBottom + 0.03;
+            const lapelAt = (u, v, p) => {
+                const uu = u * clamp((G0.y - yClip) / (G0.y - B.y), 0, 1);
+                const I = lapelInner(uu), O = lapelOuter(uu), T = lapelTop(v);
+                const x = (1 - v) * I.x + v * O.x + (1 - uu) * T.x + uu * B.x
+                    - ((1 - uu) * (1 - v) * G0.x + (1 - uu) * v * P.x + uu * B.x);
+                const y = (1 - v) * I.y + v * O.y + (1 - uu) * T.y + uu * B.y
+                    - ((1 - uu) * (1 - v) * G0.y + (1 - uu) * v * P.y + uu * B.y);
+                const xx = x - 0.0025 * (1 - v) ;
+                const phi = side * torso.phiForX(y, Math.max(0.0005, xx), JACKET_OFFSET);
+                const topFade = 1 - smoothstep(-0.2, -0.38, y);
+                let extra = 0.0034;
+                extra += 0.0042 * (1 - smoothstep(0, 0.32, v)) * (0.45 + 0.55 * topFade);
+                if (v < 0.05) extra -= 0.007 * Math.pow(1 - v / 0.05, 2);
+                extra += 0.0012 * Math.sin(Math.PI * v);
+                jacketPoint(y, phi, extra, p);
+                let ao = 1 - 0.45 * Math.pow(1 - smoothstep(0, 0.06, v), 2);
+                ao *= 1 - 0.22 * Math.exp(-uu * (G0.y - B.y) / 0.003);
+                // Buttonhole on the wearer's left lapel.
+                if (side > 0) {
+                    const bx = lapelOuterX(-0.232) - 0.024 * kx, by = -0.232;
+                    const along = (x - bx) * 0.94 + (y - by) * 0.34;
+                    const across = -(x - bx) * 0.34 + (y - by) * 0.94;
+                    if (Math.abs(along) < 0.011) ao *= 1 - 0.45 * gauss(across, 0.0011);
+                }
+                return ao;
+            };
+            add(fixWinding(gridGeometry(rows, cols, lapelAt, uv, jTile), torso), jacketMat, 'lapel');
+            // Edge thickness: outer edge and gorge/notch edge.
+            const edge = [];
+            for (let i = 0; i <= rows; i++) { const q = new THREE.Vector3(); lapelAt(i / rows, 1, q); edge.push(q); }
+            add(edgeStrip(edge, torso, 0.0045, 0.85, 0.35), jacketMat, 'lapel-edge');
+            const topEdge = [];
+            for (let j = Math.floor(cols * 0.5); j <= cols; j++) { const q = new THREE.Vector3(); lapelAt(0, j / cols, q); topEdge.push(q); }
+            add(edgeStrip(topEdge, torso, 0.0042, 0.8, 0.35), jacketMat, 'lapel-top');
+        }
+
+        // ---- Top collar: fold line hugging the shirt collar, fall onto the shoulders.
+        // Its front edge runs along the gorge seam G0 -> C (shared with the lapel).
+        for (const side of [-1, 1]) {
+            const rows = 18, cols = 72;
+            const collarAt = (t, v, p) => {
+                const tt = t * 1.3 - 0.3;           // < 0: inner stand, > 0: visible fall
+                const phiF = lerp(phiF0, Math.PI, v);
+                const phiO = lerp(phiC, Math.PI, v);
+                const yF = collarFoldY(v);
+                const yO = collarOuterY(v);
+                let y, phi, r;
+                if (tt < 0) {
+                    const k = -tt / 0.3;
+                    y = yF - k * 0.022;
+                    phi = side * phiF;
+                    r = bandR(y, phi, 0.0056 + 0.0015 * (1 - k));
+                } else {
+                    y = lerp(yF, yO, tt);
+                    phi = lerp(phiF, phiO, tt);
+                    // Near the gorge follow the seam line exactly (front projection).
+                    const wFront = 1 - smoothstep(0, 0.16, v);
+                    if (wFront > 0) {
+                        const fx = lerp(G0.x, C.x, tt) + 0.0008, fy = lerp(G0.y, C.y, tt) - 0.0016 * Math.sin(Math.PI * Math.min(1, tt * 1.4));
+                        const yy = lerp(y, fy, wFront);
+                        const pf = torso.phiForX(yy, fx, JACKET_OFFSET);
+                        y = yy;
+                        phi = lerp(phi, pf, wFront);
+                    }
+                    phi *= side;
+                    const off = jacketOffset(y, phi) + 0.0038 + 0.0035 * Math.sin(Math.PI * Math.min(1, tt * 1.15));
+                    r = Math.max(torso.radius(y, phi) + off + 0.0012 * (1 - smoothstep(0, 0.16, v)), bandR(y, phi, 0.0068 + 0.002 * (1 - tt)));
+                }
+                const sec = torso.section(y);
+                const czz = y > -0.13 ? lerp(neck.cz, sec.cz, smoothstep(-0.11, -0.13, y)) : sec.cz;
+                p.set(cx + Math.sin(phi) * r, y, czz + Math.cos(phi) * r);
+                return tt < 0 ? 0.45 : (0.84 + 0.16 * Math.sin(Math.PI * Math.min(1, tt * 1.2)));
+            };
+            add(fixWinding(gridGeometry(rows, cols, collarAt, uv, jTile), torso), jacketMat, 'jacket-collar');
+            const outer = [];
+            for (let j = 0; j <= cols; j++) { const q = new THREE.Vector3(); collarAt(1, j / cols, q); outer.push(q); }
+            add(edgeStrip(outer, torso, 0.0042, 0.85, 0.35), jacketMat, 'collar-edge');
+            const front = [];
+            for (let i = Math.ceil(rows * 0.3 + nT * rows * 0.7); i <= rows; i++) { const q = new THREE.Vector3(); collarAt(i / rows, 0, q); front.push(q); }
+            add(edgeStrip(front, torso, 0.0042, 0.85, 0.35), jacketMat, 'collar-front');
+        }
+    } else {
+        // Collarless blazer: bound front edge with visible thickness.
+        for (const side of [-1, 1]) {
+            const pts = [];
+            for (let i = 0; i <= 60; i++) {
+                const y = lerp(-0.124, Math.max(breakY, yBottom + 0.03), i / 60);
+                const phi = side * torso.phiForX(y, rollX(y), JACKET_OFFSET);
+                pts.push(jacketPoint(y, phi, 0.001, new THREE.Vector3()));
+            }
+            add(edgeStrip(pts, torso, 0.0055, 0.85, 0.35), jacketMat, 'jacket-edge');
+        }
+        // Back neckline band.
+        add(fixWinding(gridGeometry(3, 64, (u, v, p) => {
+            const edge = torso.phiForX(-0.126, rollX(-0.126), JACKET_OFFSET);
+            const phi = edge + v * (Math.PI * 2 - 2 * edge);
+            const y = lerp(-0.124, -0.135, u) + 0.003 * hb(phi);
+            jacketPoint(y, phi, 0.001 + 0.0015 * Math.sin(u * Math.PI), p);
+            return 0.85;
+        }, uv, jTile), torso), jacketMat, 'jacket-neckline');
+    }
+
+    // ---- Breast welt pocket (wearer's left), optional pocket square.
+    {
+        const py = -0.33 + (female ? 0.03 : 0);
+        const px0 = Wd.x * 0.98 + 0.01, px1 = px0 + 0.1 * kx;
+        if (py > yBottom + 0.05) {
+            add(fixWinding(gridGeometry(3, 24, (u, v, p) => {
+                const x = lerp(px0, px1, v);
+                const y = py + (x - px0) * 0.08 - u * 0.022;
+                const phi = torso.phiForX(y, x, JACKET_OFFSET);
+                jacketPoint(y, phi, 0.0016 * Math.sin(u * Math.PI) + 0.0012, p);
+                return 0.9 - 0.25 * Math.max(gauss(u, 0.15), gauss(1 - u, 0.15));
+            }, uv, jTile), torso), jacketMat, 'welt');
+            if (!female && cl.pocketSquare) {
+                const sqMat = ownMaterial(fabricMaterial([0.86, 0.86, 0.84], 'cotton', { roughness: 0.55, sheen: 0.3, normalScale: 0.3 }));
+                add(fixWinding(gridGeometry(4, 14, (u, v, p) => {
+                    const x = lerp(px0 + 0.03 * kx, px1 - 0.03 * kx, v);
+                    const y = py + (x - px0) * 0.08 + u * 0.012 * (1 - 0.6 * Math.abs(v - 0.5) * 2);
+                    const phi = torso.phiForX(y, x, JACKET_OFFSET);
+                    jacketPoint(y, phi, 0.0028, p);
+                    return 0.75 + 0.25 * u;
+                }, uv, 0.012), torso), sqMat, 'pocket-square');
+            }
+        }
+    }
+
+    // ---- Lapel pin (party disc or national tricolour) at the buttonhole.
+    if (cl.pin && lapels) {
+        const y = -0.232;
+        const x = lapelOuterX(y) - 0.024 * kx;
+        const phi = torso.phiForX(y, x, JACKET_OFFSET);
+        const pos = jacketPoint(y, phi, 0.0105, new THREE.Vector3());
+        const pin = new THREE.Group();
+        if (cl.pinStyle === 'flag') {
+            const cols = [[0.85, 0.6, 0.02], [0.0, 0.3, 0.12], [0.55, 0.03, 0.04]];
+            cols.forEach((c, i) => {
+                const m = ownMaterial(new THREE.MeshPhysicalMaterial({ color: new THREE.Color(...c), roughness: 0.25, clearcoat: 1, clearcoatRoughness: 0.1 }));
+                const g = new THREE.BoxGeometry(0.012, 0.0028, 0.0012);
+                disposables.push(g);
+                const b = new THREE.Mesh(g, m);
+                b.position.set(0, 0.0028 - i * 0.0028, 0);
+                b.castShadow = true;
+                pin.add(b);
+            });
+            const frameG = new THREE.BoxGeometry(0.0134, 0.0098, 0.0008);
+            const frameM = ownMaterial(new THREE.MeshPhysicalMaterial({ color: 0xd8b26a, metalness: 1, roughness: 0.3 }));
+            disposables.push(frameG);
+            const fm = new THREE.Mesh(frameG, frameM);
+            fm.position.z = -0.0005;
+            pin.add(fm);
+        } else {
+            const pinMat = ownMaterial(new THREE.MeshPhysicalMaterial({ color: new THREE.Color(...cl.accent), metalness: 0.2, roughness: 0.3, clearcoat: 1 }));
+            const rimMat = ownMaterial(new THREE.MeshPhysicalMaterial({ color: 0xcfb06a, metalness: 1, roughness: 0.28 }));
+            const g = new THREE.CylinderGeometry(0.0042, 0.0042, 0.0014, 24);
+            const rg = new THREE.TorusGeometry(0.0043, 0.0006, 6, 24);
+            disposables.push(g, rg);
+            const disc = new THREE.Mesh(g, pinMat);
+            disc.rotation.x = Math.PI / 2;
+            disc.castShadow = true;
+            const rim = new THREE.Mesh(rg, rimMat);
+            pin.add(disc, rim);
+        }
+        pin.position.copy(pos);
+        pin.rotation.y = phi * 0.8;
+        pin.rotation.z = -0.15;
+        group.add(pin);
+    }
+
+    // ---- Necklace (pearls / gold chain) on open or crew necklines.
+    if (cl.necklace && (top === 'crew' || top === 'blouse' || openShirt)) {
         const pearl = rng() > 0.5;
-        const beadMat = pearl
-            ? new THREE.MeshPhysicalMaterial({ color: 0xefe8dc, roughness: 0.18, clearcoat: 1, iridescence: 0.4, sheen: 0.5 })
-            : new THREE.MeshPhysicalMaterial({ color: 0xd8b26a, metalness: 1, roughness: 0.25 });
-        const count = 80;
-        const radius = pearl ? 0.0032 : 0.0014;
-        const beads = new THREE.InstancedMesh(new THREE.SphereGeometry(radius, 12, 8), beadMat, count);
+        const beadMat = ownMaterial(pearl
+            ? new THREE.MeshPhysicalMaterial({ color: 0xe9e2d4, roughness: 0.16, clearcoat: 1, clearcoatRoughness: 0.05, iridescence: 0.35, sheen: 0.4, sheenColor: new THREE.Color(1, 0.95, 0.9) })
+            : new THREE.MeshPhysicalMaterial({ color: 0xd8b26a, metalness: 1, roughness: 0.22 }));
+        const count = pearl ? 74 : 160;
+        const radius = pearl ? 0.0031 : 0.0011;
+        const beads = new THREE.InstancedMesh(new THREE.SphereGeometry(radius, pearl ? 14 : 6, pearl ? 10 : 4), beadMat, count);
         const m = new THREE.Matrix4();
         const q = new THREE.Vector3();
+        const sag = top === 'crew' ? 0.012 : 0.036;
         for (let i = 0; i < count; i++) {
-            const phi = (i / (count - 1) - 0.5) * 4.4;
-            const y = yC - 0.018 - 0.045 * Math.pow(Math.max(0, Math.cos(phi / 2.2)), 8);
-            torso.point(y, phi, 0.002 + radius, q);
+            const phi = (i / count) * Math.PI * 2 - Math.PI;
+            const front = Math.pow(Math.max(0, Math.cos(phi / 2)), 6);
+            const y = (top === 'crew' ? crewTop(phi) - 0.006 : -0.118 - 0.012 * hb(phi) * 0) - sag * front - (top === 'crew' ? 0 : 0.006);
+            const r = torso.radius(y, phi) + radius + (top === 'crew' ? 0.0035 : -0.0008);
+            const s = torso.section(y);
+            q.set(cx + Math.sin(phi) * r, y, (y > -0.13 ? neck.cz : s.cz) + Math.cos(phi) * r);
             m.makeTranslation(q.x, q.y, q.z);
             beads.setMatrixAt(i, m);
         }
         beads.castShadow = true;
         group.add(beads);
-        disposables.push(beads.geometry, beadMat);
+        disposables.push(beads.geometry);
     }
 
+    // ---- Contact shadow of the collar/neckline on the neck (multiply blend).
+    {
+        const aoMat = ownMaterial(new THREE.MeshBasicMaterial({
+            vertexColors: true,
+            transparent: true,
+            depthWrite: false,
+            blending: THREE.CustomBlending,
+            blendEquation: THREE.AddEquation,
+            blendSrc: THREE.DstColorFactor,
+            blendDst: THREE.ZeroFactor,
+            polygonOffset: true,
+            polygonOffsetFactor: -2,
+            polygonOffsetUnits: -2
+        }));
+        patchHeadMaterial(aoMat, deformUniforms, { cacheKey: 'neck-ao' });
+        const edgeY = phi => {
+            if (top === 'shirt') return bandTop(phi);
+            if (top === 'crew') return crewTop(phi);
+            return lapels ? collarFoldY(phiToV(Math.abs(phi), phiF0)) : -0.124;
+        };
+        const height = 0.022;
+        const g = gridGeometry(10, 72, (u, v, p) => {
+            const phi = (v - 0.5) * Math.PI * 2;
+            const y = edgeY(phi) - 0.002 + u * height;
+            const r = Math.max(torso.meshRadius(y, phi), torso.neckRadius(y, phi) * 0.98) + 0.0007;
+            p.set(cx + Math.sin(phi) * r, y, neck.cz + Math.cos(phi) * r);
+            const k = Math.pow(1 - u, 2.2);
+            // Stronger at the sides and back where the collar hugs the neck.
+            const strength = (top === 'shirt' ? 0.55 : 0.4) * (0.7 + 0.3 * hb(phi));
+            return 1 - strength * k;
+        }, () => [0, 0]);
+        const ring = add(g, aoMat, 'neck-contact', { cast: false, renderOrder: 3 });
+        ring.frustumCulled = false;
+        if (top === 'blouse' || openShirt) ring.visible = false;
+    }
+
+    group.traverse(o => { if (o.isMesh) o.frustumCulled = false; });
+
+    // Subtle breathing and shoulders following the head.
+    const breathPhase = rng() * Math.PI * 2;
+    const breathRate = 2 * Math.PI / (3.8 + rng() * 1.4);
     return {
         group,
         torso,
+        update(frame, time) {
+            const head = (frame && frame.head) || {};
+            const breath = Math.sin(time * breathRate + breathPhase);
+            group.position.set((+head.x || 0) * 0.25, (+head.y || 0) * 0.3 + breath * 0.0008, (+head.z || 0) * 0.2);
+            group.rotation.set(0, (+head.yaw || 0) * 0.07, (+head.roll || 0) * 0.05);
+            group.scale.set(1 + breath * 0.0012, 1, 1 + breath * 0.002);
+        },
         dispose() {
             for (const d of disposables) d.dispose();
         }
     };
 }
 
+function pickPattern(rng, entries) {
+    const total = entries.reduce((s, e) => s + e[1], 0);
+    let r = rng() * total;
+    for (const [value, weight] of entries) {
+        r -= weight;
+        if (r <= 0) return value;
+    }
+    return entries[0][0];
+}
+
 // ----------------------------------------------------------------- glasses
 
 function lensOutline(style, w, h) {
     const pts = [];
-    const n = 48;
+    const n = 64;
     for (let i = 0; i < n; i++) {
         const a = (i / n) * Math.PI * 2;
         const c = Math.cos(a), s = Math.sin(a);
         let x, y;
         if (style === 'round') {
-            x = c * w * 0.46; y = s * h * 0.58;
+            x = c * w * 0.5; y = s * h * 0.5;
         } else {
-            // Rounded rectangle via superellipse, slightly deeper at the outer-bottom.
-            const e = style === 'rimless' ? 3 : 4;
+            // Soft rectangle (superellipse), deeper on the outer-bottom, flatter top.
+            const e = style === 'rimless' ? 3.2 : style === 'browline' ? 3.6 : 4;
             x = Math.sign(c) * Math.pow(Math.abs(c), 2 / e) * w * 0.5;
             y = Math.sign(s) * Math.pow(Math.abs(s), 2 / e) * h * 0.5;
-            if (y < 0) y *= 1 + 0.12 * Math.max(0, x / (w * 0.5));
+            if (y < 0) y *= 1 + 0.1 * Math.max(0, x / (w * 0.5)) - 0.06 * Math.max(0, -x / (w * 0.5));
+            if (y > 0) y *= 1 - 0.06 * Math.max(0, -x / (w * 0.5));
         }
         pts.push(new THREE.Vector2(x, y));
     }
     return pts;
+}
+
+/** Half-width of the skin around the arm path (z from front to the ear). */
+function measureTemples(baked, skinEnd, yArm) {
+    const zs = [];
+    for (let z = 0.075; z >= -0.03; z -= 0.005) {
+        let m = 0;
+        for (let i = 0; i < skinEnd; i++) {
+            const y = baked[i * 3 + 1], zz = baked[i * 3 + 2];
+            if (Math.abs(y - yArm) < 0.005 && Math.abs(zz - z) < 0.004) m = Math.max(m, Math.abs(baked[i * 3]));
+        }
+        zs.push([z, m]);
+    }
+    return zs;
+}
+
+function noseSide(baked, skinEnd, y, x) {
+    let best = -Infinity;
+    for (let i = 0; i < skinEnd; i++) {
+        if (Math.abs(baked[i * 3 + 1] - y) < 0.003 && Math.abs(Math.abs(baked[i * 3]) - x) < 0.0025) best = Math.max(best, baked[i * 3 + 2]);
+    }
+    return best;
 }
 
 export function buildGlasses(persona, head, deformUniforms) {
@@ -560,97 +1305,176 @@ export function buildGlasses(persona, head, deformUniforms) {
     const group = new THREE.Group();
     group.name = 'glasses';
     const disposables = [];
+    const rng = mulberry32(persona.seed ^ 0x6a55);
+    const brown = gl.frame[0] > gl.frame[2] * 1.4 && gl.frame[0] > 0.02;
+    const tortoise = !gl.metal && brown && gl.style !== 'rimless';
     const frameMat = new THREE.MeshPhysicalMaterial({
-        color: new THREE.Color(...gl.frame),
-        metalness: gl.metal ? 0.9 : 0,
-        roughness: gl.metal ? 0.25 : 0.18,
+        color: tortoise ? 0xffffff : new THREE.Color(...gl.frame),
+        metalness: gl.metal ? 1 : 0,
+        roughness: gl.metal ? 0.22 : 0.14,
         clearcoat: gl.metal ? 0 : 1,
-        clearcoatRoughness: 0.08,
-        envMapIntensity: 1.2
+        clearcoatRoughness: 0.06,
+        envMapIntensity: gl.metal ? 1.4 : 1.0,
+        transmission: 0
     });
+    if (gl.metal) {
+        // Metal frames read as gunmetal / silver / gold, never pure black wire.
+        const tone = gl.frame[0] + gl.frame[1] + gl.frame[2];
+        if (tone < 0.05) frameMat.color.setRGB(0.18, 0.18, 0.19);
+        else if (brown) frameMat.color.setRGB(0.75, 0.56, 0.3);
+        else frameMat.color.setRGB(0.55, 0.56, 0.58);
+    }
+    if (tortoise) frameMat.map = tortoiseTexture();
     patchHeadMaterial(frameMat, deformUniforms, { cacheKey: 'glasses-frame' });
     const lensMat = new THREE.MeshPhysicalMaterial({
-        color: 0xffffff,
+        color: new THREE.Color(0.94, 0.96, 0.95),
         metalness: 0,
-        roughness: 0.02,
+        roughness: 0.04,
         transparent: true,
-        opacity: 0.08,
-        envMapIntensity: 2.2,
+        opacity: 0.045,
+        envMapIntensity: 1.3,
         specularIntensity: 1,
+        clearcoat: 1,
+        clearcoatRoughness: 0.02,
+        iridescence: 0.35,
+        iridescenceIOR: 1.8,
+        iridescenceThicknessMinimum: 250,
+        iridescenceThicknessMaximum: 420,
         depthWrite: false,
         side: THREE.DoubleSide
     });
     patchHeadMaterial(lensMat, deformUniforms, { cacheKey: 'glasses-lens' });
-    disposables.push(frameMat, lensMat);
+    const edgeMat = new THREE.MeshPhysicalMaterial({
+        color: 0xdfe6e8, roughness: 0.12, transparent: true, opacity: 0.22, envMapIntensity: 1.4, depthWrite: false
+    });
+    patchHeadMaterial(edgeMat, deformUniforms, { cacheKey: 'glasses-edge' });
+    const padMat = new THREE.MeshPhysicalMaterial({ color: 0xf2f0ea, roughness: 0.2, transparent: true, opacity: 0.6, clearcoat: 1 });
+    patchHeadMaterial(padMat, deformUniforms, { cacheKey: 'glasses-pad' });
+    disposables.push(frameMat, lensMat, edgeMat, padMat);
+    const addMesh = (geom, mat, cast = true) => {
+        const mesh = new THREE.Mesh(geom, mat);
+        mesh.castShadow = cast;
+        group.add(mesh);
+        disposables.push(geom);
+        return mesh;
+    };
 
-    const scale = persona.build.headScale;
-    const w = 0.046 * scale * (gl.style === 'round' ? 0.92 : 1);
-    const h = (gl.style === 'round' ? 0.038 : gl.style === 'half' ? 0.028 : 0.031) * scale;
-    const wire = gl.metal || gl.style === 'rimless' ? 0.0009 : 0.0021;
+    const eyeY = (head.eyeCentres[0].y + head.eyeCentres[1].y) / 2;
+    const eyeX = (Math.abs(head.eyeCentres[0].x) + Math.abs(head.eyeCentres[1].x)) / 2;
+    const yArm = eyeY + 0.007;
+    const temples = head.baked ? measureTemples(head.baked, head.skinEnd, yArm) : null;
+    const templeAt = z => {
+        if (!temples) return head.templeHalfWidth;
+        let best = temples[0];
+        for (const t of temples) if (Math.abs(t[0] - z) < Math.abs(best[0] - z)) best = t;
+        return best[1] || head.templeHalfWidth;
+    };
+    const frontZ = head.corneaFrontZ + 0.012;
+    // Frame front spans the head at the temples (no arms flaring outwards).
+    const headHalf = Math.max(templeAt(frontZ - 0.015), templeAt(frontZ - 0.025)) || head.templeHalfWidth;
+    const endX = Math.min(headHalf + 0.0035, 0.074);
+    const bridge = 0.0085 + rng() * 0.002;
+    let w = (endX - 0.004 - bridge) ;                        // lens width
+    w = clamp(w, 0.044, 0.056) * (gl.style === 'round' ? 0.9 : 1);
+    const h = (gl.style === 'round' ? w * 0.86 : gl.style === 'half' ? 0.029 : 0.034 + rng() * 0.004);
+    const lensCx = bridge + w / 2;
+    const acetate = !gl.metal && gl.style !== 'rimless';
+    const rimR = acetate ? 0.0019 : gl.style === 'browline' ? 0.0026 : 0.00075;
     const outline = lensOutline(gl.style, w, h);
-    const lensCentres = head.eyeCentres.map(c => new THREE.Vector3(c.x * 1.06, c.y - 0.001, head.corneaFrontZ + 0.014));
+    const centreY = eyeY - 0.0025;
 
-    for (let side = 0; side < 2; side++) {
-        const centre = lensCentres[side];
-        const sgn = centre.x > 0 ? 1 : -1;
-        const curve = outline.map(p => new THREE.Vector3(centre.x + p.x * sgn, centre.y + p.y, centre.z - Math.pow(p.x / w, 2) * 0.006 - (p.x * sgn) * 0.05));
-        // Frame rim (full, top-only for half-rims, none for rimless).
+    const lensPoint = (x, y, sgn, out = new THREE.Vector3()) => {
+        // Face-form wrap (~6 deg), pantoscopic tilt (~8 deg), base curve.
+        const X = sgn * (lensCx + x);
+        const z = frontZ - Math.pow(x / w, 2) * 0.004 - (x) * 0.1 - (y) * 0.14 - y * y * 0.4;
+        return out.set(X, centreY + y, z);
+    };
+
+    for (const sgn of [1, -1]) {
+        const curve = outline.map(p => lensPoint(p.x, p.y, sgn));
         if (gl.style !== 'rimless') {
             let pts = curve;
-            if (gl.style === 'half' || gl.style === 'browline') {
-                pts = curve.filter((_p, i) => i <= outline.length / 2 + 1);
+            const partial = gl.style === 'half' || gl.style === 'browline';
+            if (partial) pts = curve.filter((_p, i) => i <= outline.length / 2);
+            const path = new THREE.CatmullRomCurve3(pts, !partial, 'centripetal');
+            const geom = new THREE.TubeGeometry(path, 128, rimR, acetate ? 10 : 6, !partial);
+            addMesh(geom, frameMat);
+            if (gl.style === 'browline' || gl.style === 'half') {
+                const lower = new THREE.CatmullRomCurve3(curve.slice(outline.length / 2 - 1).concat([curve[0]]), false);
+                addMesh(new THREE.TubeGeometry(lower, 64, gl.style === 'browline' ? 0.0005 : 0.00035, 5, false), gl.style === 'browline' ? new THREE.MeshPhysicalMaterial({ color: 0x8a8c90, metalness: 1, roughness: 0.25 }) : edgeMat, false);
             }
-            const closed = !(gl.style === 'half' || gl.style === 'browline');
-            const path = new THREE.CatmullRomCurve3(pts, closed, 'centripetal');
-            const radius = gl.style === 'browline' ? 0.0028 : wire;
-            const geom = new THREE.TubeGeometry(path, 96, radius, 8, closed);
-            const mesh = new THREE.Mesh(geom, frameMat);
-            mesh.castShadow = true;
-            group.add(mesh);
-            disposables.push(geom);
-            if (gl.style === 'browline') {
-                const lower = new THREE.CatmullRomCurve3(curve.slice(outline.length / 2), false);
-                const g2 = new THREE.TubeGeometry(lower, 48, 0.0007, 6, false);
-                const m2 = new THREE.Mesh(g2, frameMat);
-                group.add(m2);
-                disposables.push(g2);
-            }
+        } else {
+            addMesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(curve, true), 128, 0.0005, 5, true), edgeMat, false);
         }
         // Lens.
         const shape = new THREE.Shape(outline.map(p => new THREE.Vector2(p.x, p.y)));
-        const lg = new THREE.ShapeGeometry(shape, 12);
+        const lg = new THREE.ShapeGeometry(shape, 16);
         const lp = lg.attributes.position;
+        const tmp = new THREE.Vector3();
         for (let i = 0; i < lp.count; i++) {
-            const x = lp.getX(i), y = lp.getY(i);
-            lp.setXYZ(i, centre.x + x * sgn, centre.y + y, centre.z - Math.pow(x / w, 2) * 0.006 - (x * sgn) * 0.05 - (y * y) * 0.6);
+            lensPoint(lp.getX(i), lp.getY(i), sgn, tmp);
+            lp.setXYZ(i, tmp.x, tmp.y, tmp.z);
         }
         lg.computeVertexNormals();
-        group.add(new THREE.Mesh(lg, lensMat));
-        disposables.push(lg);
-        // Temple arm from the outer edge back to the ear.
-        const outer = new THREE.Vector3(centre.x + sgn * w * 0.5, centre.y + h * 0.18, centre.z - 0.006 - w * 0.5 * 0.05);
-        const hinge = new THREE.Vector3(sgn * (head.templeHalfWidth + 0.003), outer.y + 0.001, outer.z - 0.012);
-        const ear = new THREE.Vector3(sgn * (head.templeHalfWidth + 0.004), head.earTopY, head.earZ);
-        const behind = new THREE.Vector3(sgn * (head.templeHalfWidth - 0.002), head.earTopY - 0.022, head.earZ - 0.018);
-        const armPath = new THREE.CatmullRomCurve3([outer, hinge, ear, behind]);
-        const ag = new THREE.TubeGeometry(armPath, 48, gl.metal ? 0.0009 : 0.0016, 6, false);
-        const arm = new THREE.Mesh(ag, frameMat);
-        arm.castShadow = true;
-        group.add(arm);
-        disposables.push(ag);
+        const lens = addMesh(lg, lensMat, false);
+        lens.renderOrder = 4;
+        // Endpiece + hinge: from the outer rim straight back to the temple line.
+        const outerPt = lensPoint(w * 0.5, h * 0.22, sgn);
+        const hinge = new THREE.Vector3(sgn * endX, outerPt.y, frontZ - 0.008);
+        const endPath = new THREE.CatmullRomCurve3([outerPt, new THREE.Vector3(sgn * (endX - 0.001), outerPt.y, frontZ - 0.002), hinge]);
+        addMesh(new THREE.TubeGeometry(endPath, 12, acetate ? 0.0021 : 0.0011, 6, false), frameMat);
+        // Temple arm hugging the head back to the ear, then bending down behind it.
+        const armPts = [hinge];
+        for (let z = frontZ - 0.018; z > -0.004; z -= 0.008) {
+            const x = Math.min(templeAt(z) + 0.0028, Math.abs(hinge.x) + 0.002);
+            armPts.push(new THREE.Vector3(sgn * x, lerp(hinge.y, head.earTopY + 0.002, (frontZ - 0.018 - z) / (frontZ - 0.012)), z));
+        }
+        const last = armPts[armPts.length - 1];
+        armPts.push(new THREE.Vector3(last.x * 0.97, head.earTopY - 0.012, last.z - 0.012));
+        armPts.push(new THREE.Vector3(last.x * 0.93, head.earTopY - 0.03, last.z - 0.016));
+        const armPath = new THREE.CatmullRomCurve3(armPts, false, 'centripetal');
+        const armG = new THREE.TubeGeometry(armPath, 64, acetate ? 0.0017 : 0.0008, 6, false);
+        if (acetate) {
+            // Acetate temples are taller than thick.
+            const ps = armG.attributes.position;
+            const c = new THREE.Vector3();
+            for (let i = 0; i < ps.count; i++) {
+                const t = Math.floor(i / 7) / 64;
+                armPath.getPointAt(Math.min(1, t), c);
+                ps.setX(i, c.x + (ps.getX(i) - c.x) * 0.55);
+                ps.setY(i, c.y + (ps.getY(i) - c.y) * 1.5);
+            }
+            armG.computeVertexNormals();
+        }
+        addMesh(armG, frameMat);
+        // Nose pads on metal / rimless frames.
+        if (!acetate) {
+            const py = centreY - h * 0.18;
+            const px = bridge * 0.85;
+            const nz = head.baked ? noseSide(head.baked, head.skinEnd, py, px + 0.0015) : frontZ - 0.01;
+            const padZ = Number.isFinite(nz) ? nz + 0.0018 : frontZ - 0.01;
+            const pad = addMesh(new THREE.SphereGeometry(0.0034, 12, 8), padMat, false);
+            pad.scale.set(0.35, 1, 0.75);
+            pad.position.set(sgn * (px + 0.001), py, padZ);
+            pad.rotation.y = -sgn * 0.6;
+            const armP = new THREE.CatmullRomCurve3([
+                lensPoint(-w * 0.5 + 0.002, -h * 0.05, sgn),
+                new THREE.Vector3(sgn * (px + 0.002), py + 0.004, (frontZ + padZ) / 2),
+                new THREE.Vector3(sgn * (px + 0.0016), py + 0.001, padZ + 0.001)
+            ]);
+            addMesh(new THREE.TubeGeometry(armP, 10, 0.0004, 4, false), frameMat, false);
+        }
     }
     // Bridge.
-    const l = lensCentres[0], r = lensCentres[1];
-    const left = l.x > r.x ? l : r;
-    const right = l.x > r.x ? r : l;
-    const bridgePts = [
-        new THREE.Vector3(left.x - w * 0.47, left.y + h * 0.18, left.z + 0.001),
-        new THREE.Vector3(0, left.y + h * 0.22, left.z + 0.004),
-        new THREE.Vector3(right.x + w * 0.47, right.y + h * 0.18, right.z + 0.001)
-    ];
-    const bg = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(bridgePts), 24, wire * 0.9, 6, false);
-    group.add(new THREE.Mesh(bg, frameMat));
-    disposables.push(bg);
+    const bl = lensPoint(-w * 0.5, h * 0.2, 1);
+    const br = lensPoint(-w * 0.5, h * 0.2, -1);
+    const bridgePts = [bl, new THREE.Vector3(0, centreY + h * (acetate ? 0.18 : 0.28), frontZ + 0.003), br];
+    addMesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(bridgePts), 24, acetate ? 0.0022 : 0.0008, 6, false), frameMat);
+    if (gl.metal && gl.style !== 'rimless' && rng() > 0.5) {
+        // Double (aviator-style) top bar.
+        const tl = lensPoint(-w * 0.3, h * 0.5 + 0.001, 1), tr = lensPoint(-w * 0.3, h * 0.5 + 0.001, -1);
+        addMesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3([tl, new THREE.Vector3(0, tl.y + 0.0015, frontZ + 0.002), tr]), 16, 0.0006, 5, false), frameMat);
+    }
     group.traverse(o => { o.frustumCulled = false; });
     return {
         group,

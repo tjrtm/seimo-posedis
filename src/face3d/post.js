@@ -1,9 +1,12 @@
 // Compact broadcast-camera post pipeline:
 //   scene -> MSAA HDR target (with depth)
 //   bright-pass + separable blur at quarter resolution (bloom / halation)
-//   final: depth-of-field disc blur, bloom, ACES filmic tone mapping,
-//          sRGB encode, vignette, film grain, subtle chromatic aberration,
-//          cut-to-speaker fade.
+//   short-range SSAO at half resolution + depth-aware blur (contact shadows)
+//   final: depth-of-field disc blur (with an in-focus band covering face and
+//          shoulders), camera detail enhancement, bloom, white balance,
+//          neutral filmic tone mapping (hue-preserving, keeps skin from going
+//          orange) with a gentle broadcast contrast curve, sRGB encode,
+//          vignette, film grain, faint chromatic aberration, cut fade.
 import * as THREE from 'three';
 
 const FULLSCREEN_VS = /* glsl */`
@@ -45,11 +48,88 @@ void main() {
 }
 `;
 
+
+// Screen-space ambient occlusion (half resolution, depth only): short-range
+// contact occlusion where geometry meets (collar/neck, hair/skin, ears, chin
+// over the neck) that the shadow map and baked AO miss.
+const SSAO_FS = /* glsl */`
+uniform sampler2D tDepth;
+uniform vec2 uTexel;
+uniform float uNear;
+uniform float uFar;
+uniform vec2 uProj;          // projectionMatrix[0][0], [1][1]
+uniform float uRadius;
+varying vec2 vUv;
+float viewZ(vec2 uv) {
+    float d = texture2D(tDepth, uv).x * 2.0 - 1.0;
+    return (2.0 * uNear * uFar) / (uFar + uNear - d * (uFar - uNear));
+}
+vec3 viewPos(vec2 uv) {
+    float z = viewZ(uv);
+    return vec3((uv * 2.0 - 1.0) * z / uProj, -z);
+}
+void main() {
+    float zc = viewZ(vUv);
+    if (zc > uFar * 0.6) { gl_FragColor = vec4(1.0); return; }
+    vec3 P = viewPos(vUv);
+    vec3 px = viewPos(vUv + vec2(uTexel.x, 0.0)) - P;
+    vec3 nx = P - viewPos(vUv - vec2(uTexel.x, 0.0));
+    vec3 py = viewPos(vUv + vec2(0.0, uTexel.y)) - P;
+    vec3 ny = P - viewPos(vUv - vec2(0.0, uTexel.y));
+    vec3 dx = abs(px.z) < abs(nx.z) ? px : nx;
+    vec3 dy = abs(py.z) < abs(ny.z) ? py : ny;
+    vec3 N = normalize(cross(dx, dy));
+    float rs = uRadius * uProj.y / zc * 0.5;            // radius in uv
+    float rot = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
+    float occ = 0.0;
+    for (int i = 0; i < 12; i++) {
+        float fi = float(i) + 0.5;
+        float r = sqrt(fi / 12.0) * rs;
+        float a = fi * 2.39996323 + rot;
+        vec3 S = viewPos(vUv + vec2(cos(a), sin(a)) * r);
+        vec3 v = S - P;
+        float d2 = dot(v, v);
+        float fall = max(0.0, 1.0 - d2 / (uRadius * uRadius * 4.0));
+        occ += max(0.0, dot(N, v) / sqrt(d2 + 1e-8) - 0.15) * fall;
+    }
+    float ao = clamp(1.0 - occ / 12.0 * 2.6, 0.0, 1.0);
+    gl_FragColor = vec4(vec3(ao), 1.0);
+}
+`;
+
+// Depth-aware separable blur for the AO buffer.
+const AO_BLUR_FS = /* glsl */`
+uniform sampler2D tAo;
+uniform sampler2D tDepth;
+uniform vec2 uDir;
+uniform float uNear;
+uniform float uFar;
+varying vec2 vUv;
+float viewZ(vec2 uv) {
+    float d = texture2D(tDepth, uv).x * 2.0 - 1.0;
+    return (2.0 * uNear * uFar) / (uFar + uNear - d * (uFar - uNear));
+}
+void main() {
+    float zc = viewZ(vUv);
+    float sum = 0.0;
+    float wsum = 0.0;
+    for (int i = -3; i <= 3; i++) {
+        vec2 uv = vUv + uDir * float(i);
+        float w = exp(-float(i * i) / 8.0) * exp(-abs(viewZ(uv) - zc) * 60.0);
+        sum += texture2D(tAo, uv).r * w;
+        wsum += w;
+    }
+    gl_FragColor = vec4(vec3(sum / max(wsum, 1e-4)), 1.0);
+}
+`;
+
 const FINAL_FS = /* glsl */`
 #include <common>
 uniform sampler2D tColor;
 uniform sampler2D tDepth;
 uniform sampler2D tBloom;
+uniform sampler2D tAo;
+uniform float uAoStrength;
 uniform vec2 uResolution;
 uniform float uNear;
 uniform float uFar;
@@ -63,6 +143,10 @@ uniform float uVignette;
 uniform float uFade;
 uniform float uTime;
 uniform float uAberration;
+uniform float uFocusBand;
+uniform float uSharpen;
+uniform vec3 uWhiteBalance;
+uniform float uContrast;
 varying vec2 vUv;
 
 float linearDepth(vec2 uv) {
@@ -72,19 +156,26 @@ float linearDepth(vec2 uv) {
 }
 
 float coc(float depth) {
-    float c = abs(depth - uFocus) / depth * uAperture;
+    // Everything within +-uFocusBand metres of the focus plane stays sharp.
+    float c = max(abs(depth - uFocus) - uFocusBand, 0.0) / depth * uAperture;
     return clamp(c, 0.0, uMaxCoc);
 }
 
-vec3 aces(vec3 color) {
-    // ACES fitted (Stephen Hill), same curve family as three's ACESFilmic.
-    const mat3 inM = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777);
-    const mat3 outM = mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602);
-    color = inM * color;
-    vec3 a = color * (color + 0.0245786) - 0.000090537;
-    vec3 b = color * (0.983729 * color + 0.4329510) + 0.238081;
-    color = a / b;
-    return clamp(outM * color, 0.0, 1.0);
+// Khronos PBR Neutral tone mapper: linear below ~0.76, hue-preserving
+// highlight compression.
+vec3 neutralTonemap(vec3 color) {
+    const float startCompression = 0.8 - 0.04;
+    const float desaturation = 0.15;
+    float x = min(color.r, min(color.g, color.b));
+    float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+    color -= offset;
+    float peak = max(color.r, max(color.g, color.b));
+    if (peak < startCompression) return color;
+    const float d = 1.0 - startCompression;
+    float newPeak = 1.0 - d * d / (peak + d - startCompression);
+    color *= newPeak / peak;
+    float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
+    return mix(color, vec3(newPeak), g);
 }
 
 vec3 toSRGB(vec3 c) {
@@ -96,6 +187,15 @@ void main() {
     float centreDepth = linearDepth(vUv);
     float centreCoc = coc(centreDepth);
     vec3 color = texture2D(tColor, vUv).rgb;
+    if (centreCoc < 0.6 && uSharpen > 0.0) {
+        // Camera detail enhancement (luma unsharp mask) on in-focus areas.
+        vec3 n = texture2D(tColor, vUv + vec2(texel.x, 0.0)).rgb + texture2D(tColor, vUv - vec2(texel.x, 0.0)).rgb
+            + texture2D(tColor, vUv + vec2(0.0, texel.y)).rgb + texture2D(tColor, vUv - vec2(0.0, texel.y)).rgb;
+        vec3 hp = color - n * 0.25;
+        float l = dot(hp, vec3(0.2126, 0.7152, 0.0722));
+        float lc = dot(color, vec3(0.2126, 0.7152, 0.0722));
+        color += clamp(l, -0.08, 0.08) * uSharpen * (1.0 - centreCoc / 0.6) * lc / max(lc, 0.05);
+    }
     if (centreCoc > 0.6) {
         // Golden-angle disc gather, weighted to avoid sharp foreground bleeding.
         vec3 acc = color;
@@ -121,13 +221,17 @@ void main() {
         color.r = mix(color.r, texture2D(tColor, vUv - shift).r, 0.85);
         color.b = mix(color.b, texture2D(tColor, vUv + shift).b, 0.85);
     }
+    // Contact occlusion (only on in-focus foreground; the plate is far away).
+    color *= mix(1.0, texture2D(tAo, vUv).r, uAoStrength * (1.0 - smoothstep(0.6, 2.0, centreCoc)));
     color += texture2D(tBloom, vUv).rgb * uBloom;
-    color *= uExposure;
-    color = aces(color);
+    color *= uExposure * uWhiteBalance;
+    color = neutralTonemap(max(color, vec3(0.0)));
     // Vignette (optical falloff).
     float vig = 1.0 - uVignette * smoothstep(0.12, 0.62, edge * 1.6);
     color *= vig;
-    color = toSRGB(color);
+    color = toSRGB(clamp(color, 0.0, 1.0));
+    // Gentle S-curve (broadcast contrast) around mid grey.
+    color = mix(color, color * color * (3.0 - 2.0 * color), uContrast);
     // Film grain (luma-weighted, temporally varying).
     float g = fract(sin(dot(gl_FragCoord.xy + fract(uTime * 7.31) * 97.0, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
     float lum = dot(color, vec3(0.299, 0.587, 0.114));
@@ -149,6 +253,8 @@ export class BroadcastPost {
         this.sceneTarget.depthTexture = new THREE.DepthTexture(2, 2, THREE.UnsignedIntType);
         this.bloomA = new THREE.WebGLRenderTarget(2, 2, { type: THREE.HalfFloatType, depthBuffer: false });
         this.bloomB = new THREE.WebGLRenderTarget(2, 2, { type: THREE.HalfFloatType, depthBuffer: false });
+        this.aoA = new THREE.WebGLRenderTarget(2, 2, { depthBuffer: false });
+        this.aoB = new THREE.WebGLRenderTarget(2, 2, { depthBuffer: false });
 
         this.quadCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
         this.quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
@@ -160,6 +266,33 @@ export class BroadcastPost {
             uniforms: { tColor: { value: null }, uTexel: { value: new THREE.Vector2() }, uThreshold: { value: 1.1 } },
             vertexShader: FULLSCREEN_VS,
             fragmentShader: BRIGHT_FS,
+            depthTest: false,
+            depthWrite: false
+        });
+        this.ssaoMaterial = new THREE.ShaderMaterial({
+            uniforms: {
+                tDepth: { value: this.sceneTarget.depthTexture },
+                uTexel: { value: new THREE.Vector2() },
+                uNear: { value: 0.1 },
+                uFar: { value: 10 },
+                uProj: { value: new THREE.Vector2(1, 1) },
+                uRadius: { value: 0.022 }
+            },
+            vertexShader: FULLSCREEN_VS,
+            fragmentShader: SSAO_FS,
+            depthTest: false,
+            depthWrite: false
+        });
+        this.aoBlurMaterial = new THREE.ShaderMaterial({
+            uniforms: {
+                tAo: { value: null },
+                tDepth: { value: this.sceneTarget.depthTexture },
+                uDir: { value: new THREE.Vector2() },
+                uNear: { value: 0.1 },
+                uFar: { value: 10 }
+            },
+            vertexShader: FULLSCREEN_VS,
+            fragmentShader: AO_BLUR_FS,
             depthTest: false,
             depthWrite: false
         });
@@ -175,6 +308,8 @@ export class BroadcastPost {
                 tColor: { value: this.sceneTarget.texture },
                 tDepth: { value: this.sceneTarget.depthTexture },
                 tBloom: { value: this.bloomA.texture },
+                tAo: { value: this.aoA.texture },
+                uAoStrength: { value: 0.65 },
                 uResolution: { value: new THREE.Vector2(2, 2) },
                 uNear: { value: 0.1 },
                 uFar: { value: 10 },
@@ -182,12 +317,16 @@ export class BroadcastPost {
                 uAperture: { value: 9 },
                 uMaxCoc: { value: 7 },
                 uExposure: { value: 1.0 },
-                uBloom: { value: 0.12 },
-                uGrain: { value: 0.022 },
-                uVignette: { value: 0.32 },
+                uBloom: { value: 0.08 },
+                uGrain: { value: 0.016 },
+                uVignette: { value: 0.28 },
                 uFade: { value: 1 },
                 uTime: { value: 0 },
-                uAberration: { value: 1 }
+                uAberration: { value: 0.35 },
+                uFocusBand: { value: 0.18 },
+                uSharpen: { value: 0.6 },
+                uWhiteBalance: { value: new THREE.Vector3(0.97, 1.0, 1.035) },
+                uContrast: { value: 0.22 }
             },
             vertexShader: FULLSCREEN_VS,
             fragmentShader: FINAL_FS,
@@ -202,6 +341,11 @@ export class BroadcastPost {
         const bh = Math.max(1, Math.round(height / 4));
         this.bloomA.setSize(bw, bh);
         this.bloomB.setSize(bw, bh);
+        const aw = Math.max(1, Math.round(width / 2));
+        const ah = Math.max(1, Math.round(height / 2));
+        this.aoA.setSize(aw, ah);
+        this.aoB.setSize(aw, ah);
+        this.aoSize = new THREE.Vector2(aw, ah);
         this.finalMaterial.uniforms.uResolution.value.set(width, height);
         this.bloomSize = new THREE.Vector2(bw, bh);
         this.fullSize = new THREE.Vector2(width, height);
@@ -233,6 +377,23 @@ export class BroadcastPost {
             this._pass(this.blurMaterial, this.bloomA);
         }
 
+        // Contact AO at half resolution + depth-aware blur.
+        const so = this.ssaoMaterial.uniforms;
+        so.uNear.value = camera.near;
+        so.uFar.value = camera.far;
+        so.uTexel.value.set(1 / this.aoSize.x, 1 / this.aoSize.y);
+        so.uProj.value.set(camera.projectionMatrix.elements[0], camera.projectionMatrix.elements[5]);
+        this._pass(this.ssaoMaterial, this.aoA);
+        const bu = this.aoBlurMaterial.uniforms;
+        bu.uNear.value = camera.near;
+        bu.uFar.value = camera.far;
+        bu.tAo.value = this.aoA.texture;
+        bu.uDir.value.set(1 / this.aoSize.x, 0);
+        this._pass(this.aoBlurMaterial, this.aoB);
+        bu.tAo.value = this.aoB.texture;
+        bu.uDir.value.set(0, 1 / this.aoSize.y);
+        this._pass(this.aoBlurMaterial, this.aoA);
+
         const u = this.finalMaterial.uniforms;
         u.uNear.value = camera.near;
         u.uFar.value = camera.far;
@@ -251,6 +412,10 @@ export class BroadcastPost {
         this.sceneTarget.dispose();
         this.bloomA.dispose();
         this.bloomB.dispose();
+        this.aoA.dispose();
+        this.aoB.dispose();
+        this.ssaoMaterial.dispose();
+        this.aoBlurMaterial.dispose();
         this.quad.geometry.dispose();
         this.brightMaterial.dispose();
         this.blurMaterial.dispose();
