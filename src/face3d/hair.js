@@ -1031,9 +1031,9 @@ const STYLE_RECIPES = {
     receding: { front: 3.6, top: 3.2, side: 1.1, back: 1.05, nape: 0.55, vol: 0.6, lift: 0.3, stiff: 0.45, clump: 0.26, count: 42000 },
     bald_fringe: { front: 0.9, top: 0.9, side: 0.9, back: 0.9, nape: 0.55, vol: 0.2, lift: 0.14, stiff: 0.5, clump: 0.1, count: 26000 },
     pixie: { front: 6.0, top: 5.5, side: 3.0, back: 3.0, nape: 2.0, vol: 1.1, lift: 0.3, stiff: 0.38, clump: 0.38, count: 46000 },
-    bob: { end: -6.5, vol: 0.6, lift: 0.15, stiff: 0.32, clump: 0.28, count: 58000, curlUnder: 1 },
-    shoulder: { end: -17, vol: 0.5, lift: 0.12, stiff: 0.32, clump: 0.36, count: 56000, curlUnder: 0.4 },
-    long: { end: -25, vol: 0.48, lift: 0.11, stiff: 0.32, clump: 0.36, count: 54000, curlUnder: 0.2 },
+    bob: { end: -6.5, vol: 0.45, lift: 0.15, stiff: 0.32, clump: 0.28, count: 58000, curlUnder: 1 },
+    shoulder: { end: -17, vol: 0.36, lift: 0.12, stiff: 0.32, clump: 0.36, count: 56000, curlUnder: 0.4 },
+    long: { end: -25, vol: 0.34, lift: 0.11, stiff: 0.32, clump: 0.36, count: 54000, curlUnder: 0.2 },
     updo: { gather: [0, 9.6, -9.4], vol: 0.35, lift: 0.1, stiff: 0.5, clump: 0.45, count: 38000 },
     ponytail: { gather: [0, 7.4, -9.6], vol: 0.35, lift: 0.1, stiff: 0.5, clump: 0.45, count: 38000 }
 };
@@ -1149,8 +1149,11 @@ function combDirection(rec, persona, g, n, out) {
             dz = (-0.45 + 0.1 * frontW) * topW - 0.45 * (1 - topW);
             // Temples / in front of the ear: swept back behind the ear.
             const temple = smoothstep(1.5, 5.0, g[2]) * smoothstep(9.0, 6.0, g[1]) * smoothstep(3.5, 5.5, Math.abs(g[0]));
-            dz -= temple * 1.6;
-            dy += temple * 0.5;
+            // (Hanging styles keep more hair forward at the temples, framing the
+            // face like a real fall of hair, instead of sweeping it all back.)
+            const sweep = rec.end !== undefined ? 0.7 : 1.6;
+            dz -= temple * sweep;
+            dy += temple * 0.5 * sweep / 1.6;
             if (hair.fringe && frontW > 0.4 && g[1] > 8.0) {
                 const fw = smoothstep(0.4, 0.9, frontW);
                 dx = dx * (1 - fw) + away * 0.25 * fw;
@@ -1248,8 +1251,8 @@ function integrateStrand(ctx, a, comb, opts, out) {
             // Hanging hair falls close along the head and neck instead of
             // tenting out from the widest part of the skull.
             // Only strands wider than the head are pulled in; then they fall straight.
-            const over = Math.abs(x) - 0.082;
-            if (over > 0) tx -= Math.sign(x) * opts.inward * smoothstep(0.0, 0.025, over) * smoothstep(opts.earY + 0.03, opts.earY - 0.03, y);
+            const over = Math.abs(x) - 0.07;
+            if (over > 0) tx -= Math.sign(x) * opts.inward * smoothstep(0.0, 0.018, over) * smoothstep(opts.earY + 0.03, opts.earY - 0.03, y);
         }
         if (opts.backBias && y < opts.earY) tz -= opts.backBias * smoothstep(opts.earY, opts.earY - 0.06, y);
         if (opts.curlUnder && t > 0.75) {
@@ -1459,9 +1462,9 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
     const partSide = hair.partSide || 1;
     const opts = {
         backBias: 0, segs: 6, length: 0.03, lift: rec.lift, stiff: rec.stiff, gravity: null, wave: 0, waveFreq: 6, wavePhase: 0,
-        minH: 0.0005, vol: volume, layer: 0.5, maxBand: isLong ? 0.0045 : 0.003 + volume * 0.25, torso, faceGuard: isLong ? faceGuard : null,
-        curlUnder: rec.curlUnder || 0, earY: isLong ? eyeY + 0.012 : -Infinity, gather: gatherM, inward: isLong ? 0.3 : 0,
-        lowBand: isLong ? 0.014 : 0, chinY: eyeY - 0.12
+        minH: 0.0005, vol: volume, layer: 0.5, maxBand: isLong ? 0.003 : 0.003 + volume * 0.25, torso, faceGuard: isLong ? faceGuard : null,
+        curlUnder: rec.curlUnder || 0, earY: isLong ? eyeY + 0.012 : -Infinity, gather: gatherM, inward: isLong ? 0.8 : 0,
+        lowBand: isLong ? 0.009 : 0, chinY: eyeY - 0.12
     };
     const gravityShort = t => 0.04 * t;
     const gravityMed = t => 0.06 + 0.18 * t * t;
@@ -1488,7 +1491,7 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
             // a touch shorter; the heavy side falls forward more.
             const tuck = a.g[0] * partSide > 0;
             L *= tuck ? 0.96 : 1.02;
-            opts.backBias = tuck ? 0.32 : 0.1;
+            opts.backBias = tuck ? 0.26 : 0.08;
         } else L *= 0.88 + rng() * 0.24;
         L *= 1 - 0.6 * vellus;
         // Baby hairs at the hairline: short and fine.
@@ -2003,7 +2006,7 @@ function buildFacialHair(ctx, persona, morph, quality, stubbleOnly) {
         return v > 0.05 ? smoothstep(0.05, 0.8, v) : 0;
     };
     const stubble = style === 'stubble';
-    const base = stubble ? 17000 : style === 'mustache' ? 2800 : style === 'goatee' ? 7500 : style === 'full_beard' ? 22000 : 15000;
+    const base = stubble ? 17000 : style === 'mustache' ? 480 : style === 'goatee' ? 7500 : style === 'full_beard' ? 22000 : 15000;
     const roots = scatterRoots(ctx, rng, thresholded, thresholded, Math.round(base * quality * (0.6 + 0.5 * fh.density)));
     if (!roots.count) return null;
     const trim = (stubbleOnly ? 0.12 + 0.08 * fh.density : fh.trimLength || 0.8) * CM;
@@ -2072,10 +2075,12 @@ function buildFacialHair(ctx, persona, morph, quality, stubbleOnly) {
         const lock = 0.5 + 0.5 * noise3(g[0] * 1.3 + 9.7, g[1] * 1.3, g[2] * 1.3);
         // Moustache: finer, partly translucent hairs so it shows structure
         // instead of reading as a solid slab; full beards slightly finer too.
-        const mo = moHair ? 0.6 : style === 'full_beard' ? 0.85 : 1;
-        buffer.add(_pts, segs + 1, n, rng(), (0.8 + 0.4 * rng()) * (1 - 0.3 * edge) * mo, strandWhite(rng, greyP), (1 - 0.45 * edge) * (moHair ? 0.55 + 0.35 * rng() : 1), anchors, moHair ? rng() : lock);
+        const mo = moHair ? 0.8 : style === 'full_beard' ? 0.85 : 1;
+        buffer.add(_pts, segs + 1, n, rng(), (0.8 + 0.4 * rng()) * (1 - 0.3 * edge) * mo, strandWhite(rng, greyP), (1 - 0.45 * edge) * (moHair ? 0.4 + 0.4 * rng() : 1), anchors, moHair ? rng() : lock);
     }
-    if (!stubble) buffer.bakeOcclusion(new THREE.Vector3(0, ctx.skull.centre.y - 0.07, ctx.skull.centre.z - 0.01), 0.9, 0.3);
+    // (A lone moustache is a thin layer: little self-shadowing, so it does not
+    // read as a dark pad.)
+    if (!stubble) buffer.bakeOcclusion(new THREE.Vector3(0, ctx.skull.centre.y - 0.07, ctx.skull.centre.z - 0.01), style === 'mustache' ? 0.45 : 0.9, style === 'mustache' ? 0.55 : 0.3);
     const lodCounts = buffer.shuffleForLod(persona.seed ^ (stubbleOnly ? 0x5ab1e : 0xbea2d), LOD_FRACTIONS.facial);
     const geo = buffer.toGeometry();
     if (geo) geo.userData.lodCounts = lodCounts;
@@ -2173,7 +2178,7 @@ export class HairSystem {
         // saturated in mass); per-strand variation comes from the shader.
         const bpl = linearLuma(beardPig);
         beardPig.lerp(new THREE.Color(bpl, bpl, bpl), 0.2);
-        const bpMax = Math.max(0.012, Math.min(lum * 0.85, 0.05 + lum * 0.3) + 0.004);
+        const bpMax = Math.max(0.012, Math.min(lum * (fh.style === 'mustache' ? 1.0 : 0.85), 0.05 + lum * 0.3) + 0.004);
         if (linearLuma(beardPig) > bpMax) beardPig.multiplyScalar(bpMax / linearLuma(beardPig));
         // Facial hair lies on the skin: shadowed by it (no rim-light glitter),
         // highlights clamped low, coverage-true alpha (no pixel-width boost).
@@ -2194,7 +2199,14 @@ export class HairSystem {
         }
         this.beard.uniforms.uHairWidth.value = 0.00012;
         // Full beards: sub-pixel hairs fade more, so the mass reads soft.
-        this.beard.uniforms.uCovAlpha.value = fh.style === 'full_beard' ? 0.62 : 0.75;
+        this.beard.uniforms.uCovAlpha.value = fh.style === 'full_beard' || fh.style === 'mustache' ? 0.62 : 0.75;
+        // A lone moustache: light roots and a soft sheen, so single hairs and
+        // the skin between them read instead of a dark mass.
+        if (fh.style === 'mustache') {
+            this.beard.uniforms.uRootDark.value = 0.8;
+            this.beard.uniforms.uSpecStrength.value = 0.07;
+            this.beard.uniforms.uSpecMax.value = 0.035;
+        }
         this.beard.uniforms.uSkinOcclude.value = 0.8;
         this.stubble.uniforms.uHairWidth.value = 0.00006;
         this.stubble.uniforms.uTaper.value = 0.5;
@@ -2270,7 +2282,7 @@ export class HairSystem {
             if (s.uBrowDensity) s.uBrowDensity.value = (persona.female ? 0.14 : 0.28) + persona.brows.density * (persona.female ? 0.14 : 0.22);
             if (s.uBeardDensity) {
                 s.uBeardDensity.value = fh.style === 'none' ? (persona.female ? 0 : 0.2 + 0.15 * persona.ageT)
-                    : fh.style === 'stubble' ? 0.7 + fh.density * 0.25 : fh.style === 'mustache' || fh.style === 'goatee' ? 0.45 : 0.95;
+                    : fh.style === 'stubble' ? 0.7 + fh.density * 0.25 : fh.style === 'mustache' ? 0.3 : fh.style === 'goatee' ? 0.45 : 0.95;
             }
             if (s.uBeardThreshold) s.uBeardThreshold.value = 0.32;
         }
