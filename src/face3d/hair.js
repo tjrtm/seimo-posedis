@@ -1173,6 +1173,11 @@ const STYLE_RECIPES = {
 const LONG_STYLES = new Set(['bob', 'shoulder', 'long']);
 const GATHER_STYLES = new Set(['updo', 'ponytail']);
 
+/** Root scatter weight over the top for gathered styles (see makeScalpDensity). */
+function gatherRootK(y, z) {
+    return 1 - 0.3 * smoothstep(9.5, 12.5, y) * smoothstep(-6.0, 2.0, z);
+}
+
 /** Exact scalp root density (generic cm) for a persona. */
 function makeScalpDensity(persona) {
     const hair = persona.hair;
@@ -1239,7 +1244,7 @@ function makeScalpDensity(persona) {
         // way to the knot, so fewer roots are needed there; the roots go to
         // the temples and sides, where pulled-back hair otherwise thins out
         // over the undercoat.
-        if (gathered) d *= 1 - 0.3 * smoothstep(9.5, 12.5, y) * smoothstep(-6.0, 2.0, z);
+        if (gathered) d *= gatherRootK(y, z);
         // Parting: a narrow sparse line from the front hairline to the crown.
         if (hasPart && partGap > 0) {
             const along = smoothstep(-3.5, 0.0, z) * smoothstep(8.0, 10.0, y);
@@ -1681,9 +1686,10 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
     const isGather = GATHER_STYLES.has(style);
     const isPixie = style === 'pixie';
     const isFringeRoot = g => !!hair.fringe && g[2] > 5.5 && g[1] > 8.0 && Math.abs(g[0]) < 4.5;
-    // (Ear-showing cuts grow down to the ear-hugging hairline: ~8 % more
-    // scalp area, so a few more roots keep the top as dense as before.)
-    const target = Math.round(rec.count * quality * (0.85 + 0.25 * (hair.density || 0.9)) * (isLong ? 1 : 1.08));
+    // (Ear-showing cuts now grow down to the ear-hugging hairline, ~8 % more
+    // scalp area; the same root count is spread over it, which keeps the
+    // build time and triangle budget.)
+    const target = Math.round(rec.count * quality * (0.85 + 0.25 * (hair.density || 0.9)));
     const roots = scatterRoots(ctx, rng, density, density, target);
     if (!roots.count) return null;
     yield;
@@ -1721,7 +1727,9 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
         anchorAt(ctx, roots, k, a);
         combDirection(rec, persona, a.g, a.n, _comb);
         let L = styleLength(rec, persona, a.g, a.p);
-        const d = roots.dens[k];
+        // (Gathered: the density without the scatter weight over the top,
+        // which only moves roots and must not thin the strands.)
+        const d = isGather ? Math.min(1, roots.dens[k] / gatherRootK(a.g[1], a.g[2])) : roots.dens[k];
         // Hairline / thinning zones grow finer, shorter vellus hairs.
         const vellus = 1 - smoothstep(0.08, 0.55, d);
         if (isLong) {
@@ -1923,7 +1931,7 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
             // (Long and shoulder-length hair: deeper layering, so the locks
             // separate in the profile silhouette instead of a smooth sheet.)
             const depthOff = isLong ? Math.pow(guide.depth, 0.8) * (style === 'bob' ? 0.005 : 0.009) : 0;
-            const sway = isLong && style !== 'bob' ? guide.sway * 0.006 : 0;
+            const sway = isLong && style !== 'bob' ? guide.sway * 0.008 : 0;
             const cxs = ctx.skull.centre.x, czs = ctx.skull.centre.z;
             for (let i = 0; i < count; i++) {
                 const t = i / (gc - 1);
@@ -2066,8 +2074,9 @@ function buildHairCap(ctx, persona, morph) {
     const { skinEnd, genericCm, baked, bakedNormals, triangles } = ctx;
     const capScale = style === 'bald' ? 0.45 : 1.0;
     const shortCrop = !LONG_STYLES.has(style) && !GATHER_STYLES.has(style);
+    const gathered = GATHER_STYLES.has(style);
     const coverAt = (x, y, z) => {
-        const d = density(x, y, z);
+        const d = gathered ? Math.min(1, density(x, y, z) / gatherRootK(y, z)) : density(x, y, z);
         // The cap fades in behind the strand hairline (no painted edge).
         // (Starts later than the strands: the fine hairline hairs in front of
         // the mass lie on skin, not on a painted undercoat.)
@@ -2079,7 +2088,13 @@ function buildHairCap(ctx, persona, morph) {
         return Math.pow(smoothstep(0.1 + 0.08 * front, 0.97, d), expo) * capScale;
     };
     const cover = new Float32Array(skinEnd);
-    for (let v = 0; v < skinEnd; v++) cover[v] = coverAt(genericCm[v * 3], genericCm[v * 3 + 1], genericCm[v * 3 + 2]);
+    // near: raw scalp field (either hairline), to skip face triangles fast.
+    const near = new Float32Array(skinEnd);
+    for (let v = 0; v < skinEnd; v++) {
+        const x = genericCm[v * 3], y = genericCm[v * 3 + 1], z = genericCm[v * 3 + 2];
+        near[v] = Math.max(scalpField(x, y, z), scalpFieldEar(x, y, z));
+        cover[v] = near[v] > 0.1 ? coverAt(x, y, z) : 0;
+    }
     // The scalp mesh is coarse (~1 cm triangles behind the face region), so a
     // per-vertex cover gives a stepped, polygonal edge. Triangles on the
     // fade are subdivided (flat, on the skin plane) and the cover is evaluated
@@ -2087,61 +2102,61 @@ function buildHairCap(ctx, persona, morph) {
     // undercoat edge follows the irregular hairline. Morph anchors blend the
     // three corner slots.
     const pos = [], nrm = [], cov = [], anc = [], ancW = [], idx = [];
-    const vertOf = new Map();
+    // Shared vertices: corners by skin vertex, edge points by (edge, step);
+    // interior points belong to one triangle.
+    const cornerOf = new Int32Array(skinEnd).fill(-1);
+    const edgeOf = new Map();
     let nv = 0;
-    const vertex = (a, b, c, wa, wb, wc) => {
-        // Key: corner ids sorted with their weights (shared edges reuse vertices).
-        const qa = Math.round(wa * 12), qb = Math.round(wb * 12), qc = Math.round(wc * 12);
-        let key;
-        if (qb === 0 && qc === 0) key = 'v' + a;
-        else if (qc === 0) key = a < b ? a + ':' + b + ':' + qa : b + ':' + a + ':' + qb;
-        else if (qb === 0) key = a < c ? a + ':' + c + ':' + qa : c + ':' + a + ':' + qc;
-        else if (qa === 0) key = b < c ? b + ':' + c + ':' + qb : c + ':' + b + ':' + qc;
-        else key = 't' + a + ':' + b + ':' + c + ':' + qa + ':' + qb;
-        const hit = vertOf.get(key);
-        if (hit !== undefined) return hit;
-        let nx = 0, ny = 0, nz = 0;
-        for (let k = 0; k < 3; k++) {
-            const n = bakedNormals[a * 3 + k] * wa + bakedNormals[b * 3 + k] * wb + bakedNormals[c * 3 + k] * wc;
-            if (k === 0) nx = n; else if (k === 1) ny = n; else nz = n;
-        }
+    const emit = (a, b, c, wa, wb, wc, cv) => {
+        let nx = bakedNormals[a * 3] * wa + bakedNormals[b * 3] * wb + bakedNormals[c * 3] * wc;
+        let ny = bakedNormals[a * 3 + 1] * wa + bakedNormals[b * 3 + 1] * wb + bakedNormals[c * 3 + 1] * wc;
+        let nz = bakedNormals[a * 3 + 2] * wa + bakedNormals[b * 3 + 2] * wb + bakedNormals[c * 3 + 2] * wc;
         const nl = len3(nx, ny, nz) || 1;
         nx /= nl; ny /= nl; nz /= nl;
-        const px = baked[a * 3] * wa + baked[b * 3] * wb + baked[c * 3] * wc;
-        const py = baked[a * 3 + 1] * wa + baked[b * 3 + 1] * wb + baked[c * 3 + 1] * wc;
-        const pz = baked[a * 3 + 2] * wa + baked[b * 3 + 2] * wb + baked[c * 3 + 2] * wc;
-        pos.push(px + nx * 0.0008, py + ny * 0.0008, pz + nz * 0.0008);
+        pos.push(baked[a * 3] * wa + baked[b * 3] * wb + baked[c * 3] * wc + nx * 0.0008,
+            baked[a * 3 + 1] * wa + baked[b * 3 + 1] * wb + baked[c * 3 + 1] * wc + ny * 0.0008,
+            baked[a * 3 + 2] * wa + baked[b * 3 + 2] * wb + baked[c * 3 + 2] * wc + nz * 0.0008);
         nrm.push(nx, ny, nz);
-        let cv;
-        if (qb === 0 && qc === 0) cv = cover[a];
-        else {
-            const gx = genericCm[a * 3] * wa + genericCm[b * 3] * wb + genericCm[c * 3] * wc;
-            const gy = genericCm[a * 3 + 1] * wa + genericCm[b * 3 + 1] * wb + genericCm[c * 3 + 1] * wc;
-            const gz = genericCm[a * 3 + 2] * wa + genericCm[b * 3 + 2] * wb + genericCm[c * 3 + 2] * wc;
-            cv = coverAt(gx, gy, gz);
+        if (cv < 0) {
+            cv = coverAt(genericCm[a * 3] * wa + genericCm[b * 3] * wb + genericCm[c * 3] * wc,
+                genericCm[a * 3 + 1] * wa + genericCm[b * 3 + 1] * wb + genericCm[c * 3 + 1] * wc,
+                genericCm[a * 3 + 2] * wa + genericCm[b * 3 + 2] * wb + genericCm[c * 3 + 2] * wc);
         }
         cov.push(cv);
-        anc.push(morph.slot(a), morph.slot(b), morph.slot(c), 0);
+        anc.push(morph.slot(a), wb ? morph.slot(b) : 0, wc ? morph.slot(c) : 0, 0);
         ancW.push(wa, wb, wc, 0);
-        vertOf.set(key, nv);
         return nv++;
     };
+    const corner = v => {
+        if (cornerOf[v] < 0) cornerOf[v] = emit(v, v, v, 1, 0, 0, cover[v]);
+        return cornerOf[v];
+    };
+    // Point q/n of the way from p0 to p1 (canonical: from the lower id).
+    const edgePoint = (p0, p1, q, n) => {
+        if (p0 > p1) { const t = p0; p0 = p1; p1 = t; q = n - q; }
+        const key = (p0 * skinEnd + p1) * 4 + n;
+        let e = edgeOf.get(key);
+        if (e === undefined) {
+            e = nv;
+            for (let k = 1; k < n; k++) emit(p0, p1, p1, (n - k) / n, k / n, 0, -1);
+            edgeOf.set(key, e);
+        }
+        return e + q - 1;
+    };
+    const ring = new Int32Array(16);     // vertex ids of the sub-grid (n <= 3: 10 points)
     for (let i = 0; i < triangles.length; i += 3) {
         const a = triangles[i], b = triangles[i + 1], c = triangles[i + 2];
         const ca = cover[a], cb = cover[b], cc = cover[c];
         const hi = Math.max(ca, cb, cc), lo = Math.min(ca, cb, cc);
         // (Triangles just outside the edge are probed: the exact cover can
         // rise inside them.)
-        if (hi < 0.002 && Math.max(scalpField(genericCm[a * 3], genericCm[a * 3 + 1], genericCm[a * 3 + 2]),
-            scalpField(genericCm[b * 3], genericCm[b * 3 + 1], genericCm[b * 3 + 2]),
-            scalpField(genericCm[c * 3], genericCm[c * 3 + 1], genericCm[c * 3 + 2])) < 0.1) continue;
+        if (hi < 0.002 && Math.max(near[a], near[b], near[c]) < 0.1) continue;
         let n = 1;
         if (lo < 0.97 * capScale) {
-            let e = 0;
-            for (const [p, q] of [[a, b], [b, c], [c, a]]) {
-                e = Math.max(e, len3(genericCm[p * 3] - genericCm[q * 3], genericCm[p * 3 + 1] - genericCm[q * 3 + 1], genericCm[p * 3 + 2] - genericCm[q * 3 + 2]));
-            }
-            n = Math.max(1, Math.min(4, Math.ceil(e / 0.4)));
+            const ab = len3(genericCm[a * 3] - genericCm[b * 3], genericCm[a * 3 + 1] - genericCm[b * 3 + 1], genericCm[a * 3 + 2] - genericCm[b * 3 + 2]);
+            const bc = len3(genericCm[b * 3] - genericCm[c * 3], genericCm[b * 3 + 1] - genericCm[c * 3 + 1], genericCm[b * 3 + 2] - genericCm[c * 3 + 2]);
+            const ac = len3(genericCm[a * 3] - genericCm[c * 3], genericCm[a * 3 + 1] - genericCm[c * 3 + 1], genericCm[a * 3 + 2] - genericCm[c * 3 + 2]);
+            n = Math.max(1, Math.min(3, Math.ceil(Math.max(ab, bc, ac) / 0.6)));
         }
         if (n === 1 && hi < 0.002) {
             // Probe the centre before dropping an outside triangle.
@@ -2150,19 +2165,29 @@ function buildHairCap(ctx, persona, morph) {
             const gz = (genericCm[a * 3 + 2] + genericCm[b * 3 + 2] + genericCm[c * 3 + 2]) / 3;
             if (coverAt(gx, gy, gz) < 0.002) continue;
         }
-        // Barycentric grid of n x n sub-triangles.
-        const grid = [];
+        // Barycentric grid of n x n sub-triangles: row r (weight of c = r/n),
+        // column s (weight of b = s/n); ids in ring[] at gi(r, s).
+        const gi = (r, s) => r * (n + 1) - ((r * (r - 1)) >> 1) + s;
         for (let r = 0; r <= n; r++) {
-            const row = [];
-            for (let s = 0; s <= n - r; s++) row.push(vertex(a, b, c, (n - r - s) / n, s / n, r / n));
-            grid.push(row);
+            for (let s = 0; s <= n - r; s++) {
+                const t = n - r - s;
+                let id;
+                if (r === 0 && s === 0) id = corner(a);
+                else if (r === 0 && t === 0) id = corner(b);
+                else if (s === 0 && t === 0) id = corner(c);
+                else if (r === 0) id = edgePoint(a, b, s, n);
+                else if (s === 0) id = edgePoint(a, c, r, n);
+                else if (t === 0) id = edgePoint(b, c, r, n);
+                else id = emit(a, b, c, t / n, s / n, r / n, -1);
+                ring[gi(r, s)] = id;
+            }
         }
         for (let r = 0; r < n; r++) {
             for (let s = 0; s < n - r; s++) {
-                const v0 = grid[r][s], v1 = grid[r][s + 1], v2 = grid[r + 1][s];
+                const v0 = ring[gi(r, s)], v1 = ring[gi(r, s + 1)], v2 = ring[gi(r + 1, s)];
                 if (cov[v0] + cov[v1] + cov[v2] >= 0.006) idx.push(v0, v1, v2);
                 if (s < n - r - 1) {
-                    const v3 = grid[r + 1][s + 1];
+                    const v3 = ring[gi(r + 1, s + 1)];
                     if (cov[v1] + cov[v3] + cov[v2] >= 0.006) idx.push(v1, v3, v2);
                 }
             }
