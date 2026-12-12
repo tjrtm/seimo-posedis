@@ -17,7 +17,7 @@
 //    for diffuse and specular occlusion (eye sockets, nostrils, lip corners).
 import * as THREE from 'three';
 import { neutralPhotoTexture, applyPhotoSkin } from './photo_skin.js';
-import { patchHeadMaterial } from './shader_lib.js';
+import { patchHeadMaterial, MOUTH_FWD_VARYING, MOUTH_FWD_VERTEX } from './shader_lib.js';
 
 // --------------------------------------------------------------- LUT ----
 // Sum-of-Gaussians skin diffusion profile (variance mm^2, RGB weights).
@@ -142,12 +142,12 @@ export function createSkinUniforms(textures) {
 const SKIN_VERTEX_PARS = /* glsl */`
 varying float vPart;
 varying vec3 vRest;
-`;
+` + MOUTH_FWD_VARYING;
 
 const SKIN_VERTEX_POST = /* glsl */`
 vPart = aPart;
 vRest = position;
-`;
+` + MOUTH_FWD_VERTEX;
 
 const SKIN_FRAGMENT_PARS = /* glsl */`
 uniform sampler2D tSkinMaps;
@@ -205,6 +205,10 @@ vec3 skinSmoothNormal;
 vec3 skinMidNormal;
 float skinCavity;
 float skinInterior;
+// Inner-lip mucosa weight and the head's forward axis (view space): light
+// reaches the mouth interior only through the opening.
+float skinMouthIn;
+vec3 skinMouthFwd;
 float skinCurv;
 float skinThin;
 float skinAo;
@@ -254,6 +258,8 @@ const SKIN_DIRECT = /* glsl */`
 #include <lights_physical_pars_fragment>
 void RE_Direct_Skin( const in IncidentLight directLight, const in vec3 geometryPosition, const in vec3 geometryNormal, const in vec3 geometryViewDir, const in vec3 geometryClearcoatNormal, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
     vec3 L = directLight.direction;
+    // Inside the lips only light from in front of the face gets in.
+    vec3 lightCol = directLight.color * mix( 1.0, smoothstep( 0.0, 0.55, dot( L, skinMouthFwd ) ), skinMouthIn );
     float nlB = dot( geometryNormal, L );
     float nlG = dot( skinMidNormal, L );
     float nlR = dot( skinSmoothNormal, L );
@@ -276,12 +282,12 @@ void RE_Direct_Skin( const in IncidentLight directLight, const in vec3 geometryP
     float behind = saturate( -dot( L, geometryViewDir ) * 2.5 );
     float rimAtt = mix( 1.0, smoothstep( 0.5, 0.06, dotNV ), behind );
     specOcc *= rimAtt;
-    reflectedLight.directSpecular += directLight.color * dotNL * F * spec * specOcc * ( 1.0 - skinInterior );
+    reflectedLight.directSpecular += lightCol * dotNL * F * spec * specOcc * ( 1.0 - skinInterior );
     #ifdef USE_SHEEN
-        sheenSpecularDirect += dotNL * directLight.color * BRDF_Sheen( L, geometryViewDir, geometryNormal, material.sheenColor, material.sheenRoughness );
+        sheenSpecularDirect += dotNL * lightCol * BRDF_Sheen( L, geometryViewDir, geometryNormal, material.sheenColor, material.sheenRoughness );
     #endif
 
-    vec3 diffuse = sss * directLight.color * ( 1.0 - F * 0.5 );
+    vec3 diffuse = sss * lightCol * ( 1.0 - F * 0.5 );
     // Contact darkening where the shadow map is too coarse (nostrils, lip corners).
     diffuse *= mix( 1.0, skinAo, 0.3 ) * rimAtt;
     reflectedLight.directDiffuse += diffuse * BRDF_Lambert( material.diffuseContribution ) * ( 1.0 - skinInterior * 0.85 );
@@ -290,7 +296,7 @@ void RE_Direct_Skin( const in IncidentLight directLight, const in vec3 geometryP
     vec3 Lt = normalize( L + skinSmoothNormal * 0.35 );
     float back = pow( saturate( dot( geometryViewDir, -Lt ) ), 3.0 ) * 0.8 + saturate( -nlR ) * 0.08;
     vec3 transTint = skinAlbedo * vec3( 0.95, 0.38, 0.3 );
-    reflectedLight.directDiffuse += directLight.color * back * skinThin * uTranslucency * transTint * 0.3;
+    reflectedLight.directDiffuse += lightCol * back * skinThin * uTranslucency * transTint * 0.3;
 }
 #undef RE_Direct
 #define RE_Direct RE_Direct_Skin
@@ -359,6 +365,8 @@ float mouthSocket = part == 1.0 ? 1.0 : 0.0;
 float eyeSocket = part == 2.0 ? 1.0 : 0.0;
 float mouthDepth = clamp( (0.112 - vRest.z) / 0.03, 0.0, 1.0 );
 skinInterior = mouthSocket * mix( 0.35, 0.92, mouthDepth ) + eyeSocket * 0.6;
+skinMouthIn = mouthSocket * mix( 0.6, 1.0, mouthDepth );
+skinMouthFwd = normalize( vMouthFwd );
 skinCurv = clamp( maps3.a * 0.8 * uSssWidth + 0.1, 0.0, 0.7 );
 skinThin = maps3.b;
 
@@ -575,10 +583,15 @@ const SKIN_AO = /* glsl */`
     // tissue, so occluded skin keeps more red.
     vec3 aoC = mix( vec3( ao ), pow( vec3( ao ), vec3( 0.55, 1.0, 1.2 ) ), 0.8 ) * ( 1.0 - skinInterior * 0.85 );
     reflectedLight.indirectDiffuse *= aoC;
-    float specAo = ao * ao * ( 1.0 - 0.5 * skinCavity ) * ( 1.0 - skinInterior * 0.9 );
+    float specAo = ao * ao * ( 1.0 - 0.5 * skinCavity ) * ( 1.0 - skinInterior * 0.9 ) * ( 1.0 - skinMouthIn * 0.85 );
     reflectedLight.indirectSpecular *= specAo;
+    // Inner lips see the mouth and lips, not the (blue) room: what little
+    // ambient light gets in is warm bounce.
+    reflectedLight.indirectSpecular *= mix( vec3( 1.0 ), vec3( 1.0, 0.8, 0.65 ), skinMouthIn );
+    reflectedLight.indirectDiffuse = mix( reflectedLight.indirectDiffuse,
+        vec3( dot( reflectedLight.indirectDiffuse, vec3( 0.3, 0.55, 0.15 ) ) ) * vec3( 1.25, 0.85, 0.7 ), skinMouthIn );
     #if defined( USE_SHEEN )
-        sheenSpecularIndirect *= ao;
+        sheenSpecularIndirect *= ao * ( 1.0 - skinMouthIn );
     #endif
 }
 `;
@@ -603,7 +616,7 @@ export function createSkinMaterial(textures, deformUniforms) {
         uniforms,
         vertexPars: SKIN_VERTEX_PARS,
         vertexPost: SKIN_VERTEX_POST,
-        fragmentPars: SKIN_FRAGMENT_PARS,
+        fragmentPars: SKIN_FRAGMENT_PARS + MOUTH_FWD_VARYING,
         fragmentReplace: [
             ['#include <lights_physical_pars_fragment>', SKIN_DIRECT],
             ['#include <map_fragment>', SKIN_ALBEDO],
@@ -649,6 +662,8 @@ float footprint = length( fwidth( microUv ) ) * 512.0;
 skinMicroFade = 1.0 / ( 1.0 + max( footprint - 0.8, 0.0 ) * 0.9 );
 skinCavity = clamp( ( micro.a - 0.5 ) * 1.6, 0.0, 1.0 );
 skinInterior = 0.0;
+skinMouthIn = 0.0;
+skinMouthFwd = vec3( 0.0, 0.0, 1.0 );
 skinCurv = 0.12;
 skinThin = 0.0;
 #ifdef USE_COLOR

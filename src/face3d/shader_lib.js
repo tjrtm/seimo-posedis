@@ -76,6 +76,12 @@ vec3 seimasDeformNormal(vec3 n, vec3 rest) {
 }
 `;
 
+// Head forward axis in view space (the mouth opening faces it). Used by the
+// mouth-interior materials to let only light from in front of the face
+// reach inside; rim and back lights are blocked by the head.
+export const MOUTH_FWD_VARYING = 'varying vec3 vMouthFwd;\n';
+export const MOUTH_FWD_VERTEX = 'vMouthFwd = normalize( normalMatrix * ( seimasRot( uHeadEuler ) * vec3( 0.0, 0.0, 1.0 ) ) );\n';
+
 /**
  * Patches a built-in material so that it follows the head pose (neck bend,
  * eye rotation). `extra` lets callers inject more code:
