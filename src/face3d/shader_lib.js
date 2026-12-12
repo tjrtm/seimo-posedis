@@ -82,6 +82,47 @@ vec3 seimasDeformNormal(vec3 n, vec3 rest) {
 export const MOUTH_FWD_VARYING = 'varying vec3 vMouthFwd;\n';
 export const MOUTH_FWD_VERTEX = 'vMouthFwd = normalize( normalMatrix * ( seimasRot( uHeadEuler ) * vec3( 0.0, 0.0, 1.0 ) ) );\n';
 
+// How much of the outside world a point inside the mouth sees through the
+// lip opening (rest-pose coordinates, metres). View factor of the opening,
+// treated as a disc of area A at distance r facing forward:
+// F ~ A cos / (A + pi r^2). The opening grows with the jaw; multiple bounces
+// off the red mucosa keep a small floor so the deepest cavity is a dark
+// red-brown, never black. Shared by the inner lips/cheeks (skin), gums,
+// tongue and teeth so their shading matches across material borders.
+export const MOUTH_CAVITY_GLSL = /* glsl */`
+float mouthCavityView( vec3 rest, float open ) {
+    vec3 c = vec3( 0.0, -0.0345, 0.109 );
+    vec3 d = c - rest;
+    float r2 = dot( d, d );
+    float area = 0.046 * ( 0.0025 + 0.034 * clamp( open, 0.0, 1.2 ) );
+    // Points beside the opening see it obliquely.
+    float cosA = mix( 0.25, 1.0, clamp( d.z * inversesqrt( max( r2, 1e-8 ) ), 0.0, 1.0 ) );
+    float F = area * cosA / ( area + 3.14159 * r2 );
+    return clamp( F, 0.0, 1.0 );
+}
+// Average opening view factor over the cavity walls (~5 cm away).
+float mouthCavityMeanView( float open ) {
+    float area = 0.046 * ( 0.0025 + 0.034 * clamp( open, 0.0, 1.2 ) );
+    return area / ( area + 0.0079 );
+}
+// Multiplier for the room (environment) irradiance at an interior point
+// (the hue of the walls' own albedo is applied by the caller; the tint is
+// kept mild because the tone mapper's toe saturates dark reds strongly):
+// direct view of the room through the opening plus what the red, wet walls
+// pass on after a few bounces (red survives more bounces than green/blue).
+vec3 mouthCavityAmbient( float F, float open ) {
+    vec3 tint = vec3( 1.0, 0.86, 0.8 );
+    return vec3( F ) + ( 1.0 - F ) * tint * mouthCavityMeanView( open ) * 2.5;
+}
+// Key light that entered through the opening, hit the tongue and lower lip
+// and was scattered around the cavity (irradiance, before albedo).
+vec3 mouthCavityBounce( float F, float open ) {
+    vec3 tint = vec3( 1.0, 0.86, 0.8 );
+    return uMouthKey * tint * mouthCavityMeanView( open ) * ( 0.55 + 0.4 * F );
+}
+`;
+export const MOUTH_CAVITY_PARS = 'uniform vec3 uMouthKey;\n' + MOUTH_CAVITY_GLSL;
+
 /**
  * Patches a built-in material so that it follows the head pose (neck bend,
  * eye rotation). `extra` lets callers inject more code:

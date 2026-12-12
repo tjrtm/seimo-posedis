@@ -152,7 +152,9 @@ export class HeadRenderer {
         this.eyeUniforms = createEyeUniforms();
         this.mouthUniforms = {
             uTeethColor: { value: new THREE.Color(0.8, 0.76, 0.68) },
-            uMouthOpen: { value: 0 }
+            uMouthOpen: { value: 0 },
+            // Key light radiance, for the light it bounces around the open mouth.
+            uMouthKey: { value: new THREE.Color() }
         };
         this.lashUniforms = { uLashDensity: { value: 1 }, uLashColor: { value: new THREE.Color(0.02, 0.015, 0.012) } };
 
@@ -163,6 +165,10 @@ export class HeadRenderer {
         const skin = createSkinMaterial(this.textures, this.deformUniforms);
         this.skinUniforms = skin.userData.skinUniforms;
         skin.userData.skinUniforms.uMouthOpen = this.mouthUniforms.uMouthOpen;
+        skin.userData.skinUniforms.uMouthKey = this.mouthUniforms.uMouthKey;
+        this.mouthUniforms.uMouthKey.value.copy(this.lights.key.color).multiplyScalar(this.lights.key.intensity);
+        // Warm light the lids and cheek return onto the eyeballs.
+        this.eyeUniforms.uEyeBounce.value.copy(this.mouthUniforms.uMouthKey.value).multiply(new THREE.Color(0.055, 0.041, 0.034));
         // Open necklines: same tone model as the head, follows applySkinPersona.
         this.chestMaterial = createChestSkinMaterial(this.textures, null, this.skinUniforms);
         const materials = {
@@ -176,6 +182,10 @@ export class HeadRenderer {
             lacrimal: createTearLineMaterial(this.deformUniforms)
         };
         this.headMaterials = materials;
+        // The tear meniscus mirrors the bright room: give it its own env map
+        // (material.envMapIntensity is ignored for scene.environment, which
+        // the rest of the head shares at scene.environmentIntensity).
+        materials.lacrimal.envMap = this.envTarget.texture;
         const opaqueGroups = new Set(['skin', 'mouth', 'teeth', 'iris']);
         const hidden = new THREE.MeshBasicMaterial({ visible: false });
         this._hiddenMaterial = hidden;

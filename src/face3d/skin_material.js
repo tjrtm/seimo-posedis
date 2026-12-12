@@ -17,7 +17,7 @@
 //    for diffuse and specular occlusion (eye sockets, nostrils, lip corners).
 import * as THREE from 'three';
 import { neutralPhotoTexture, applyPhotoSkin } from './photo_skin.js';
-import { patchHeadMaterial, MOUTH_FWD_VARYING, MOUTH_FWD_VERTEX } from './shader_lib.js';
+import { patchHeadMaterial, MOUTH_FWD_VARYING, MOUTH_FWD_VERTEX, MOUTH_CAVITY_PARS } from './shader_lib.js';
 
 // --------------------------------------------------------------- LUT ----
 // Sum-of-Gaussians skin diffusion profile (variance mm^2, RGB weights).
@@ -142,11 +142,19 @@ export function createSkinUniforms(textures) {
 const SKIN_VERTEX_PARS = /* glsl */`
 varying float vPart;
 varying vec3 vRest;
+varying vec3 vEyeRel;
 ` + MOUTH_FWD_VARYING;
 
+// vEyeRel: rest position relative to the nearer eyeball centre (lid margin
+// and conjunctiva masks; rest space, so the masks follow blinks and gaze).
 const SKIN_VERTEX_POST = /* glsl */`
 vPart = aPart;
 vRest = position;
+{
+    vec3 eL = position - uEyeCenter[0];
+    vec3 eR = position - uEyeCenter[1];
+    vEyeRel = dot( eL, eL ) < dot( eR, eR ) ? eL : eR;
+}
 ` + MOUTH_FWD_VERTEX;
 
 const SKIN_FRAGMENT_PARS = /* glsl */`
@@ -197,6 +205,7 @@ uniform float uTranslucency;
 uniform float uMouthOpen;
 uniform float uSkinDebug;
 uniform float uNeckRimY;
+` + MOUTH_CAVITY_PARS + /* glsl */`
 vec3 skinDebugColor;
 varying float vPart;
 varying vec3 vRest;
@@ -209,6 +218,13 @@ float skinInterior;
 // reaches the mouth interior only through the opening.
 float skinMouthIn;
 vec3 skinMouthFwd;
+// Inner lips / cheeks (mouth socket): weight, view factor of the lip opening
+// and the direct-light gate derived from it (shader_lib mouthCavityView).
+float skinMouthSocket = 0.0;
+float skinMouthView = 1.0;
+float skinMouthDirect = 1.0;
+// Wet tissue at the eye: lid margins (waterline) and conjunctiva.
+float skinWet = 0.0;
 float skinCurv;
 float skinThin;
 float skinAo;
@@ -267,7 +283,7 @@ const SKIN_DIRECT = /* glsl */`
 void RE_Direct_Skin( const in IncidentLight directLight, const in vec3 geometryPosition, const in vec3 geometryNormal, const in vec3 geometryViewDir, const in vec3 geometryClearcoatNormal, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
     vec3 L = directLight.direction;
     // Inside the lips only light from in front of the face gets in.
-    vec3 lightCol = directLight.color * mix( 1.0, smoothstep( 0.0, 0.55, dot( L, skinMouthFwd ) ), skinMouthIn );
+    vec3 lightCol = directLight.color * mix( 1.0, smoothstep( 0.0, 0.55, dot( L, skinMouthFwd ) ), skinMouthIn ) * skinMouthDirect;
     float nlB = dot( geometryNormal, L );
     float nlG = dot( skinMidNormal, L );
     float nlR = dot( skinSmoothNormal, L );
@@ -302,7 +318,7 @@ void RE_Direct_Skin( const in IncidentLight directLight, const in vec3 geometryP
     vec3 diffuse = sss * lightCol * ( 1.0 - F * 0.5 );
     // Contact darkening where the shadow map is too coarse (nostrils, lip corners).
     diffuse *= mix( 1.0, skinAo, 0.3 ) * rimAtt;
-    reflectedLight.directDiffuse += diffuse * BRDF_Lambert( material.diffuseContribution ) * ( 1.0 - skinInterior * 0.85 );
+    reflectedLight.directDiffuse += diffuse * BRDF_Lambert( material.diffuseContribution ) * ( 1.0 - skinInterior * 0.85 * ( 1.0 - skinMouthSocket ) );
 
     // Thin-tissue transmission (back/rim light through ears and nostrils).
     vec3 Lt = normalize( L + skinSmoothNormal * 0.35 );
@@ -394,8 +410,26 @@ float part = floor( vPart + 0.5 );
 float mouthSocket = part == 1.0 ? 1.0 : 0.0;
 float eyeSocket = part == 2.0 ? 1.0 : 0.0;
 float mouthDepth = clamp( (0.112 - vRest.z) / 0.03, 0.0, 1.0 );
-skinInterior = mouthSocket * mix( 0.35, 0.92, mouthDepth ) + eyeSocket * 0.6;
+// Eye: the conjunctiva lining the socket is visible between the eyeball and
+// the lids and at the inner corner (caruncle); it is lit like the lids
+// around it and only darkens where it runs back behind the eyeball (also
+// what shows through the pupil opening). The lid margins that touch the
+// eyeball (waterline) are wet, pink mucosa, not skin.
+float eyeDist = length( vEyeRel );
+// Socket inside the eyeball's sphere is only seen through the pupil opening.
+float eyeFront = smoothstep( 0.002, 0.009, vEyeRel.z ) * smoothstep( 0.0139, 0.0147, eyeDist );
+// Lower lid only: the upper lid's fold lies against the eyeball in the rest
+// pose and unfolds over it in a blink, so a rest-space mask would turn the
+// whole closing lid wet (its waterline is hidden by the lashes anyway).
+float eyeMargin = ( 1.0 - smoothstep( 0.015, 0.0161, eyeDist ) ) * smoothstep( 0.003, 0.007, vEyeRel.z ) * smoothstep( 0.0005, -0.0025, vEyeRel.y ) * ( part == 0.0 ? 1.0 : 0.0 );
+float caruncle = exp( -pow( ( abs( vEyeRel.x ) - 0.0135 ) / 0.0028, 2.0 ) ) * step( 0.0, -vEyeRel.x * sign( vRest.x ) );
+skinWet = max( eyeSocket * eyeFront, eyeMargin );
+skinInterior = mouthSocket * mix( 0.3, 0.6, mouthDepth ) + eyeSocket * mix( 0.85, 0.2, eyeFront ) + eyeMargin * 0.3;
 skinMouthIn = mouthSocket * mix( 0.6, 1.0, mouthDepth );
+// Light reaches the inner lips and cheeks only through the lip opening.
+skinMouthSocket = mouthSocket;
+skinMouthView = mix( 1.0, mouthCavityView( vRest, uMouthOpen ), mouthSocket );
+skinMouthDirect = mix( 1.0, smoothstep( 0.02, 0.3, skinMouthView ), mouthSocket );
 skinMouthFwd = normalize( vMouthFwd );
 skinCurv = clamp( maps3.a * 0.8 * uSssWidth + 0.1, 0.0, 0.7 );
 skinThin = maps3.b;
@@ -500,10 +534,18 @@ albedo = mix( albedo, uHairColor * ( 0.75 + 0.5 * scalpNoise ), clamp( scalp, 0.
 
 // Interiors.
 // Wet inner-lip mucosa: muted rose near the lips, darker inside.
-vec3 mucosa = mix( albedo * vec3( 0.86, 0.62, 0.6 ), vec3( 0.26, 0.1, 0.095 ), mouthDepth );
+// Buccal mucosa is a moist pink-red; the depth falloff is lighting.
+vec3 mucosa = mix( albedo * vec3( 0.86, 0.62, 0.6 ), vec3( 0.36, 0.19, 0.18 ), mouthDepth );
 albedo = mix( albedo, mucosa, mouthSocket * 0.9 );
-albedo *= 1.0 - mouthSocket * mouthDepth * 0.75;
-albedo = mix( albedo, albedo * vec3( 0.7, 0.6, 0.58 ), eyeSocket );
+albedo *= 1.0 - mouthSocket * mouthDepth * 0.2;
+// Soft folds and vessels in the cheek lining (it has no texture of its own).
+if ( mouthSocket > 0.5 ) albedo *= 1.0 + mouthDepth * ( texture2D( tSkinMicro, vRest.zy * 23.0 + vec2( 0.37, 0.11 ) ).a - 0.5 ) * 0.5;
+{
+    // Palpebral conjunctiva / caruncle: pink-red, blood-rich, little melanin.
+    vec3 conj = mix( vec3( 0.52, 0.27, 0.25 ), vec3( 0.6, 0.3, 0.28 ), caruncle ) * mix( vec3( 1.0 ), albedo / max( dot( albedo, vec3( 0.3, 0.55, 0.15 ) ), 0.05 ) * 0.35, 0.3 );
+    albedo = mix( albedo, conj, eyeSocket );
+    albedo = mix( albedo, albedo * vec3( 1.02, 0.8, 0.8 ) + vec3( 0.03, 0.0, 0.0 ), eyeMargin * 0.75 );
+}
 
 skinAlbedo = albedo;
 diffuseColor.rgb = albedo;
@@ -555,7 +597,8 @@ roughnessFactor *= 1.0 + toneCm * 0.5 - tone * 0.25;
 roughnessFactor *= 1.0 - clamp( skinPhotoLum, -0.25, 0.25 ) * 1.2 - clamp( skinPhotoMidLum, -0.15, 0.15 ) * 1.6;
 // Pore clusters rougher, sebum film between them smoother.
 roughnessFactor *= 1.0 + skinSpecField * 1.4 * skinSpecAmt;
-roughnessFactor = clamp( roughnessFactor, 0.3, 0.9 );
+roughnessFactor = mix( roughnessFactor, 0.2, skinWet );
+roughnessFactor = clamp( roughnessFactor, mix( 0.3, 0.16, skinWet ), 0.9 );
 `;
 
 const SKIN_NORMAL = /* glsl */`
@@ -617,6 +660,10 @@ skinSpecNormal = normal;
     skinSmoothNormal = normalize( tbn * vec3( nMacro * 0.5 - wrinkleGrad * 0.2, 1.0 ) );
     skinMidNormal = normalize( tbn * vec3( detail * 0.8 + nMicro * microAmt * 0.25, 1.0 ) );
     skinAo = mix( macro.b, 1.0, max( skinNeckEdge, skinCorner * 0.55 ) );
+    // The socket's occlusion is the cavity model (its baked AO is zero).
+    skinAo = mix( skinAo, 1.0, skinMouthSocket );
+    // Eye socket: no baked AO either; visible near the lid margin, dark behind the eyeball.
+    skinAo = mix( skinAo, mix( 0.06, 0.8, eyeFront ), eyeSocket );
     // The neck mesh ends facing slightly down while the chest below faces
     // up: bend the last few centimetres towards the chest orientation so
     // shading under a high key light stays continuous across the neckline.
@@ -650,6 +697,13 @@ const SKIN_AO = /* glsl */`
     reflectedLight.indirectSpecular *= mix( vec3( 1.0 ), vec3( 1.0, 0.8, 0.65 ), skinMouthIn );
     reflectedLight.indirectDiffuse = mix( reflectedLight.indirectDiffuse,
         vec3( dot( reflectedLight.indirectDiffuse, vec3( 0.3, 0.55, 0.15 ) ) ) * vec3( 1.25, 0.85, 0.7 ), skinMouthIn );
+    // Inside the mouth: the room through the lip opening plus warm bounce.
+    if ( skinMouthSocket > 0.5 ) {
+        float envIrr = dot( iblIrradiance + irradiance, vec3( 0.3, 0.55, 0.15 ) );
+        reflectedLight.indirectDiffuse = ( envIrr * mouthCavityAmbient( skinMouthView, uMouthOpen )
+            + mouthCavityBounce( skinMouthView, uMouthOpen ) ) * BRDF_Lambert( skinAlbedo );
+        reflectedLight.indirectSpecular *= skinMouthView / max( specAo, 1e-3 ) * 0.5;
+    }
     #if defined( USE_SHEEN )
         sheenSpecularIndirect *= ao * ( 1.0 - skinMouthIn );
     #endif
@@ -676,7 +730,7 @@ export function createSkinMaterial(textures, deformUniforms) {
         uniforms,
         vertexPars: SKIN_VERTEX_PARS,
         vertexPost: SKIN_VERTEX_POST,
-        fragmentPars: SKIN_FRAGMENT_PARS + MOUTH_FWD_VARYING,
+        fragmentPars: SKIN_FRAGMENT_PARS + MOUTH_FWD_VARYING + 'varying vec3 vEyeRel;\n',
         fragmentReplace: [
             ['#include <lights_physical_pars_fragment>', SKIN_DIRECT],
             ['#include <map_fragment>', SKIN_ALBEDO],

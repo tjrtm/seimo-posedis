@@ -2,6 +2,8 @@
 // (window.lab) for automated screenshots. Not imported by the app.
 import { HeadRenderer } from '../head_renderer.js';
 import { ARKIT_NAMES } from '../head_asset.js';
+import * as THREE from 'three';
+import { patchHeadMaterial } from '../shader_lib.js';
 
 const params = new URLSearchParams(location.search);
 const stage = document.getElementById('stage');
@@ -22,6 +24,9 @@ function neutralFrame() {
 
 window.lab = {
     head,
+    // For diagnostic scripts (ID renders with head-deforming materials).
+    THREE,
+    patchHeadMaterial,
     ready: head.init().then(() => true),
     setSpeaker(info) {
         head.setSpeaker(info, { immediate: true });

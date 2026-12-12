@@ -2,7 +2,7 @@
 // with area-light catchlights, lid occlusion, tear line, eyelashes) and
 // mouth interior (teeth, gums, tongue) materials.
 import * as THREE from 'three';
-import { patchHeadMaterial, MOUTH_FWD_VARYING, MOUTH_FWD_VERTEX } from './shader_lib.js';
+import { patchHeadMaterial, MOUTH_FWD_VARYING, MOUTH_FWD_VERTEX, MOUTH_CAVITY_PARS } from './shader_lib.js';
 
 export function createEyeUniforms() {
     return {
@@ -14,7 +14,10 @@ export function createEyeUniforms() {
         uIrisSeed: { value: 0.3 },
         uScleraTint: { value: new THREE.Color(0.56, 0.52, 0.485) },
         uScleraRed: { value: 0.3 },
-        uCorneaHeight: { value: 0.0024 }
+        uCorneaHeight: { value: 0.0024 },
+        // Warm light returned onto the eyeball by the lids and cheek (set
+        // from the key light by the renderer).
+        uEyeBounce: { value: new THREE.Color(0, 0, 0) }
     };
 }
 
@@ -22,6 +25,7 @@ const EYE_VERTEX_PARS = /* glsl */`
 varying vec3 vEyeLocal;
 varying vec3 vEyeView;
 varying float vEyeIdx;
+varying vec3 vEyeDown;
 `;
 
 // View direction expressed in the rest (un-rotated) eye frame, so the
@@ -35,6 +39,7 @@ const EYE_VERTEX_POST = /* glsl */`
     vec3 dirObj = transpose( mat3( modelMatrix ) ) * ( cameraPosition - worldP );
     dirObj = transpose( seimasRot( uHeadEuler * seimasHeadWeight( position ) ) ) * dirObj;
     vEyeView = eyeIdx == 0 ? transpose( uEyeRot[0] ) * dirObj : transpose( uEyeRot[1] ) * dirObj;
+    vEyeDown = normalize( normalMatrix * ( seimasRot( uHeadEuler ) * vec3( 0.0, -1.0, 0.0 ) ) );
 }
 `;
 
@@ -48,9 +53,11 @@ uniform float uIrisSeed;
 uniform vec3 uScleraTint;
 uniform float uScleraRed;
 uniform float uCorneaHeight;
+uniform vec3 uEyeBounce;
 varying vec3 vEyeLocal;
 varying vec3 vEyeView;
 varying float vEyeIdx;
+varying vec3 vEyeDown;
 
 float eyeHash(vec2 p) { return fract(sin(dot(p, vec2(41.3, 289.1))) * 43758.5453); }
 float eyeNoise(vec2 p) {
@@ -153,9 +160,41 @@ const EYE_ALBEDO = /* glsl */`
     // Upper lid and lashes shade the top of the eyeball (rest frame: the lids
     // do not rotate with the gaze), so irises do not glow from under the lid.
     float upAmt = dot(perp, refV) / uIrisRadius;
-    diffuseColor.rgb *= mix(1.0, 0.55, smoothstep(0.1, 1.15, upAmt)) * mix(1.0, 0.85, smoothstep(-0.4, -1.4, upAmt));
+    diffuseColor.rgb *= mix(1.0, 0.55, smoothstep(0.1, 1.15, upAmt));
     // Seen through the pupil opening: the dark interior of the eye.
-    if (front < 0.5 && rr0 < uIrisRadius * 0.55) diffuseColor.rgb = vec3(0.003);
+    // Everything behind the iris disc (the eye's interior and the walls of
+    // the pupil opening, seen obliquely through the pupil) is dark too; with
+    // the sclera's wrapped lighting it would otherwise glow through it.
+    bool behindIris = rr0 < uIrisRadius && along < 0.86 * length(l);
+    if (front < 0.5 || behindIris || rr0 < uPupilRadius * 1.08) diffuseColor.rgb = vec3(0.003);
+}
+`;
+
+// Eyeball direct light: the sclera is a dense scatterer, so light wraps well
+// past the terminator (a Lambert sphere goes black at the lower lid and on
+// the side away from the key, which reads as a black rim or an empty socket).
+const EYE_DIRECT = /* glsl */`
+#include <lights_physical_pars_fragment>
+void RE_Direct_Eye( const in IncidentLight directLight, const in vec3 geometryPosition, const in vec3 geometryNormal, const in vec3 geometryViewDir, const in vec3 geometryClearcoatNormal, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
+    float nl = dot( geometryNormal, directLight.direction );
+    float wrap = 0.5 * ( 1.0 - eyeIrisMask );
+    float wrapped = saturate( ( nl + wrap ) / ( 1.0 + wrap ) );
+    // Light scattered past the terminator comes out warmer (blood vessels).
+    vec3 tint = mix( vec3( 1.0 ), vec3( 1.0, 0.8, 0.74 ), saturate( 1.0 - saturate( nl ) * 3.0 ) * wrap );
+    reflectedLight.directDiffuse += wrapped * directLight.color * tint * BRDF_Lambert( material.diffuseContribution );
+    reflectedLight.directSpecular += saturate( nl ) * directLight.color * BRDF_GGX( directLight.direction, geometryViewDir, geometryNormal, material );
+}
+#undef RE_Direct
+#define RE_Direct RE_Direct_Eye
+`;
+
+// The visible eyeball sits in a pocket of lit skin: the lower lid and cheek
+// below it and the lids around it return warm light (uEyeBounce, set from
+// the key light), mostly onto the lower half of the eye.
+const EYE_AO = /* glsl */`
+{
+    float down = saturate( dot( normal, normalize( vEyeDown ) ) * 0.6 + 0.5 );
+    reflectedLight.indirectDiffuse += uEyeBounce * ( 0.35 + 0.65 * down ) * BRDF_Lambert( diffuseColor.rgb );
 }
 `;
 
@@ -176,7 +215,9 @@ export function createInnerEyeMaterial(deformUniforms, eyeUniforms) {
         fragmentPars: EYE_FRAGMENT_PARS,
         fragmentReplace: [
             ['#include <map_fragment>', EYE_ALBEDO],
-            ['#include <roughnessmap_fragment>', 'float roughnessFactor = mix(roughness, 0.7, eyeIrisMask);']
+            ['#include <roughnessmap_fragment>', 'float roughnessFactor = mix(roughness, 0.7, eyeIrisMask);'],
+            ['#include <lights_physical_pars_fragment>', EYE_DIRECT],
+            ['#include <aomap_fragment>', EYE_AO]
         ]
     });
     return material;
@@ -233,7 +274,8 @@ export function createTearLineMaterial(deformUniforms) {
         metalness: 0,
         ior: 1.33,
         specularIntensity: 1,
-        envMapIntensity: 2.4,
+        // Applies once the renderer gives it its own envMap (see head_renderer).
+        envMapIntensity: 0.7,
         transparent: true,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
@@ -249,8 +291,9 @@ export function createTearLineMaterial(deformUniforms) {
 }
 
 // Soft shadowing of the eyeball by the lids (UE digital-human style shell):
-// a broad soft shadow under the upper lid and lashes, lighter at the lower lid
-// and in the corners.
+// a broad soft shadow under the upper lid and lashes; only a trace at the
+// lower lid and in the corners, where the eyeball meets a lit, wet lid
+// margin (a dark rim there reads as eyeliner or an empty socket).
 export function createEyeOcclusionMaterial(deformUniforms) {
     const material = new THREE.MeshBasicMaterial({
         color: 0x1c0d09,
@@ -272,7 +315,7 @@ export function createEyeOcclusionMaterial(deformUniforms) {
                 upper = upper * upper * (3.0 - 2.0 * upper);
                 float lower = smoothstep(0.32, 0.0, lv);
                 float corners = smoothstep(0.28, 0.0, lu) + smoothstep(0.72, 1.0, lu);
-                diffuseColor.a = clamp(upper * 0.68 + lower * 0.22 + corners * 0.36, 0.0, 0.85);
+                diffuseColor.a = clamp(upper * 0.68 + lower * 0.06 + corners * 0.12, 0.0, 0.85);
             }
             `]
         ]
@@ -320,51 +363,56 @@ export function createLashMaterial(deformUniforms, lashUniforms) {
     });
 }
 
-// Mouth interior lighting. The cavity is occluded by the head: direct light
-// only gets in from in front of the face (rim and back lights would
-// otherwise light the teeth and tongue from inside the skull), and the
-// ambient light it receives is not the blue room but warm bounce from the
-// lips, cheeks and tongue. mouthOcc (0 open/front .. 1 deep/closed) grows
-// with depth behind the lips and shrinks as the jaw opens.
+// Mouth interior lighting. Light reaches the cavity only through the lip
+// opening: mouthView is the view factor of that opening from the fragment
+// (shader_lib mouthCavityView), so the inner cheeks, tongue and teeth fall
+// off with depth and with a closing jaw. Direct light only gets in from in
+// front of the face (rim and back lights would otherwise light the teeth
+// and tongue from inside the skull) and only where the opening is in view;
+// the ambient is the room seen through the opening plus warm multi-bounce
+// light from the red, wet walls (never zero, so the throat reads as a deep
+// red-brown rather than a black hole).
 const MOUTH_DIRECT = /* glsl */`
 #include <lights_physical_pars_fragment>
 void RE_Direct_Mouth( const in IncidentLight directLight, const in vec3 geometryPosition, const in vec3 geometryNormal, const in vec3 geometryViewDir, const in vec3 geometryClearcoatNormal, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
     IncidentLight l = directLight;
-    l.color *= smoothstep( 0.0, 0.55, dot( l.direction, normalize( vMouthFwd ) ) );
+    l.color *= smoothstep( 0.0, 0.55, dot( l.direction, normalize( vMouthFwd ) ) ) * mouthDirectVis;
     RE_Direct_Physical( l, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
 }
 #undef RE_Direct
 #define RE_Direct RE_Direct_Mouth
 `;
 
-const MOUTH_PARS = MOUTH_FWD_VARYING + /* glsl */`
-float mouthOcc;
-// Occlusion of the cavity from depth behind the lips and the jaw opening.
-float mouthCavityOcc( float depth, float open ) {
-    return clamp( mix( 0.35, 0.97, pow( depth, 0.7 ) ) * ( 1.0 - 0.45 * clamp( open * 1.6, 0.0, 1.0 ) ), 0.0, 1.0 );
+const MOUTH_PARS = MOUTH_FWD_VARYING + MOUTH_CAVITY_PARS + /* glsl */`
+uniform float uMouthOpen;
+varying vec3 vRest;
+float mouthView;
+float mouthDirectVis;
+void mouthSetView() {
+    mouthView = mouthCavityView( vRest, uMouthOpen );
+    mouthDirectVis = smoothstep( 0.02, 0.3, mouthView );
 }
 `;
 
-// Ambient and reflections inside the mouth: warm bounce only, scaled by the
-// cavity occlusion; wet highlights stay small and warm-neutral.
 const MOUTH_AO = /* glsl */`
 {
-    float vis = 1.0 - mouthOcc;
-    // Lips, cheeks and tongue return a little of the key light as warm fill.
-    vec3 warm = vec3( 1.2, 0.86, 0.72 ) * 1.7;
-    reflectedLight.indirectDiffuse = vec3( dot( reflectedLight.indirectDiffuse, vec3( 0.3, 0.55, 0.15 ) ) ) * warm * vis;
-    reflectedLight.indirectSpecular = vec3( dot( reflectedLight.indirectSpecular, vec3( 0.3, 0.55, 0.15 ) ) ) * vec3( 1.0, 0.88, 0.76 ) * vis * vis * 0.45;
-    reflectedLight.directSpecular *= vec3( 1.0, 0.95, 0.88 ) * vis;
+    // Unoccluded room irradiance (IBL + ambient), as seen from the opening.
+    float envIrr = dot( iblIrradiance + irradiance, vec3( 0.3, 0.55, 0.15 ) );
+    reflectedLight.indirectDiffuse = ( envIrr * mouthCavityAmbient( mouthView, uMouthOpen )
+        + mouthCavityBounce( mouthView, uMouthOpen ) ) * BRDF_Lambert( diffuseColor.rgb );
+    // Wet highlights: the room only mirrors where the opening is in view.
+    float vis = mouthView;
+    reflectedLight.indirectSpecular = vec3( dot( reflectedLight.indirectSpecular, vec3( 0.3, 0.55, 0.15 ) ) ) * vec3( 1.0, 0.88, 0.76 ) * vis * 0.6;
+    reflectedLight.directSpecular *= vec3( 1.0, 0.95, 0.88 );
     #ifdef USE_CLEARCOAT
-        clearcoatSpecularIndirect = vec3( dot( clearcoatSpecularIndirect, vec3( 0.3, 0.55, 0.15 ) ) ) * vec3( 1.0, 0.88, 0.76 ) * vis * vis * 0.45;
-        clearcoatSpecularDirect *= vis;
+        clearcoatSpecularIndirect = vec3( dot( clearcoatSpecularIndirect, vec3( 0.3, 0.55, 0.15 ) ) ) * vec3( 1.0, 0.88, 0.76 ) * vis * 0.6;
     #endif
 }
 `;
 
 // Teeth: off-white with per-tooth tone variation, translucent incisal edges,
-// a darker cervical (gum-line) band, strong darkening towards the back of
-// the mouth and a wet (saliva) specular sheen.
+// a darker cervical (gum-line) band, duller molars and a wet (saliva)
+// specular sheen; the falloff towards the back of the mouth is lighting.
 export function createTeethMaterial(deformUniforms, mouthUniforms) {
     const material = new THREE.MeshPhysicalMaterial({
         color: 0xffffff,
@@ -383,23 +431,16 @@ export function createTeethMaterial(deformUniforms, mouthUniforms) {
         vertexPost: 'vRest = position;\n' + MOUTH_FWD_VERTEX,
         fragmentPars: MOUTH_PARS + /* glsl */`
             uniform vec3 uTeethColor;
-            uniform float uMouthOpen;
-            varying vec3 vRest;
-            float mouthDark;
             float teethHash(float n) { return fract(sin(n * 91.7) * 43758.5453); }
         `,
         fragmentReplace: [
             ['#include <map_fragment>', /* glsl */`
             {
-                // Darken with depth behind the lips; brighter when the mouth opens.
-                float depth = clamp((0.112 - vRest.z) / 0.04, 0.0, 1.0);
-                mouthDark = mix(0.12, 0.93, pow(depth, 0.8));
-                mouthDark = mix(mouthDark, mouthDark * 0.7, clamp(uMouthOpen * 1.6, 0.0, 1.0));
+                // Depth falloff is lighting (mouthView): the back teeth see
+                // little of the opening and stay in the cheeks' shade.
+                mouthSetView();
                 // Per-tooth tone (teeth are ~8 mm wide along the arch).
                 float ang = atan(vRest.x, vRest.z - 0.075);
-                // Teeth behind the canines sit in the cheek's shadow; seen in
-                // 3/4 view they otherwise catch the key light like metal.
-                mouthDark = max(mouthDark, 0.85 * smoothstep(0.3, 0.62, abs(ang)));
                 float toothF = ang / 0.13 + 0.5;
                 float toothId = floor(toothF) + (vRest.y < -0.0335 ? 40.0 : 0.0);
                 float tone = 0.84 + 0.18 * teethHash(toothId + 3.0);
@@ -411,12 +452,18 @@ export function createTeethMaterial(deformUniforms, mouthUniforms) {
                 float occl = abs(vRest.y + 0.0335);
                 float edge = smoothstep(0.003, 0.0, occl);              // translucent tips
                 float cervical = smoothstep(0.006, 0.0095, occl);        // towards the gums
-                // Slightly less green: dim yellowish enamel otherwise tone-maps to olive.
-                vec3 c = uTeethColor * tone * hue * gap * 0.88 * vec3(1.0, 0.96, 0.93);
+                // Less green, a touch of pink (light bounced off gums and
+                // tongue): dim yellowish enamel otherwise tone-maps to olive.
+                vec3 c = uTeethColor * tone * hue * gap * 0.88 * vec3(1.0, 0.93, 0.9);
                 c = mix(c, c * vec3(0.72, 0.78, 0.86), edge * 0.6);
                 c = mix(c, c * vec3(0.95, 0.85, 0.7), cervical * 0.6);
-                diffuseColor.rgb = c * (1.0 - mouthDark);
-                mouthOcc = max(mouthCavityOcc(depth, uMouthOpen), 0.9 * smoothstep(0.3, 0.62, abs(ang)));
+                // Molars are greyer/yellower and duller than the incisors.
+                // (and greyer: dim yellow enamel tone-maps to olive in shade).
+                float molar = smoothstep(0.3, 0.7, abs(ang));
+                c = mix(c, vec3(dot(c, vec3(0.3, 0.55, 0.15))) * vec3(1.0, 0.96, 0.95), molar * 0.45) * mix(1.0, 0.58, molar);
+                // The cheeks shade the back teeth from the key light.
+                mouthDirectVis *= 1.0 - 0.7 * molar;
+                diffuseColor.rgb = c;
             }
             `],
             ['#include <lights_physical_pars_fragment>', MOUTH_DIRECT],
@@ -426,7 +473,7 @@ export function createTeethMaterial(deformUniforms, mouthUniforms) {
 }
 
 // Gums and tongue: moist mucosa (low roughness, saliva sheen), the tongue
-// with a papillae-roughened dorsum, everything darkening with depth.
+// with a papillae-roughened dorsum; darker pharynx mucosa at the back.
 export function createMouthMaterial(deformUniforms, mouthUniforms) {
     const material = new THREE.MeshPhysicalMaterial({
         color: 0xffffff,
@@ -442,19 +489,22 @@ export function createMouthMaterial(deformUniforms, mouthUniforms) {
         vertexPars: 'varying vec3 vRest;\nvarying float vPartM;\n' + MOUTH_FWD_VARYING,
         vertexPost: 'vRest = position;\nvPartM = aPart;\n' + MOUTH_FWD_VERTEX,
         fragmentPars: MOUTH_PARS + /* glsl */`
-            uniform float uMouthOpen;
-            varying vec3 vRest;
             varying float vPartM;
-            float mouthDark;
             float mouthTongue;
             float mouthHash(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
+            float mouthNoise(vec3 p) {
+                vec3 i = floor(p), f = fract(p);
+                f = f * f * (3.0 - 2.0 * f);
+                return mix(mix(mix(mouthHash(i), mouthHash(i + vec3(1, 0, 0)), f.x), mix(mouthHash(i + vec3(0, 1, 0)), mouthHash(i + vec3(1, 1, 0)), f.x), f.y),
+                           mix(mix(mouthHash(i + vec3(0, 0, 1)), mouthHash(i + vec3(1, 0, 1)), f.x), mix(mouthHash(i + vec3(0, 1, 1)), mouthHash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+            }
         `,
         fragmentReplace: [
             ['#include <map_fragment>', /* glsl */`
             {
-                float depth = clamp((0.112 - vRest.z) / 0.045, 0.0, 1.0);
-                mouthDark = mix(0.25, 0.96, pow(depth, 0.8));
-                mouthDark = mix(mouthDark, mouthDark * 0.75, clamp(uMouthOpen * 1.6, 0.0, 1.0));
+                mouthSetView();
+                // Pharynx and soft palate: darker, more purple-red mucosa.
+                float depth = clamp((0.09 - vRest.z) / 0.06, 0.0, 1.0);
                 mouthTongue = floor(vPartM + 0.5) == 4.0 ? 1.0 : 0.0;
                 float papillae = mouthHash(floor(vRest * 2500.0));
                 float stipple = mouthHash(floor(vRest * 1800.0 + 3.1));
@@ -462,13 +512,13 @@ export function createMouthMaterial(deformUniforms, mouthUniforms) {
                 // Tongue: pinker tip, median groove, patchy pale coating on the dorsum.
                 float tip = smoothstep(0.085, 0.105, vRest.z);
                 float groove = exp(-pow(vRest.x / 0.0018, 2.0)) * (1.0 - tip);
-                float coat = smoothstep(0.45, 0.75, mouthHash(floor(vRest * 600.0))) * (1.0 - tip) * 0.35;
+                float coat = smoothstep(0.45, 0.75, mouthNoise(vRest * 600.0)) * (1.0 - tip) * 0.35;
                 vec3 tongue = mix(vec3(0.5, 0.21, 0.2), vec3(0.6, 0.27, 0.26), tip) * (0.88 + 0.22 * papillae);
                 tongue = mix(tongue, vec3(0.55, 0.42, 0.4), coat);
                 tongue *= 1.0 - 0.25 * groove;
                 vec3 base = mix(gums, tongue, mouthTongue);
-                diffuseColor.rgb = base * (1.0 - mouthDark);
-                mouthOcc = mouthCavityOcc(depth, uMouthOpen);
+                base = mix(base, mix(base, vec3(dot(base, vec3(0.3, 0.55, 0.15))), 0.35) * 0.8, depth);
+                diffuseColor.rgb = base;
             }
             `],
             ['#include <roughnessmap_fragment>', 'float roughnessFactor = mix(roughness, 0.42, mouthTongue);'],
