@@ -16,6 +16,7 @@
 //  * texture-space ray-traced ambient occlusion with a scattering tint, used
 //    for diffuse and specular occlusion (eye sockets, nostrils, lip corners).
 import * as THREE from 'three';
+import { neutralPhotoTexture, applyPhotoSkin } from './photo_skin.js';
 import { patchHeadMaterial } from './shader_lib.js';
 
 // --------------------------------------------------------------- LUT ----
@@ -124,6 +125,13 @@ export function createSkinUniforms(textures) {
         uTranslucency: { value: 1.0 },
         uMouthOpen: { value: 0.0 },
         uSkinDebug: { value: 0 },
+        // Photo-derived fine detail (photo_skin.js): two base maps, their mix,
+        // overall strength, and 0 until the persona's maps have loaded.
+        tPhotoA: { value: neutralPhotoTexture() },
+        tPhotoB: { value: neutralPhotoTexture() },
+        uPhotoMix: { value: 0.5 },
+        uPhotoAmt: { value: 1.0 },
+        uPhotoReady: { value: 0 },
         // Lowest point of the neck's front (set per speaker): chest skin
         // just below a high neck rim gets a soft contact shade.
         uNeckRimY: { value: -0.2 }
@@ -147,6 +155,15 @@ uniform sampler2D tSkinMaps3;
 uniform sampler2D tSkinNormal;
 uniform sampler2D tSkinMicro;
 uniform sampler2D tSkinLut;
+uniform sampler2D tPhotoA;
+uniform sampler2D tPhotoB;
+uniform float uPhotoMix;
+uniform float uPhotoAmt;
+uniform float uPhotoReady;
+// Log-ratio detail (stored 0.5 +- 0.5 for +-0.5) from the two base maps.
+vec3 skinPhotoDetail( vec2 uv ) {
+    return ( mix( texture2D( tPhotoA, uv ).rgb, texture2D( tPhotoB, uv ).rgb, uPhotoMix ) - 0.5 );
+}
 uniform float uMelanin;
 uniform float uHemoglobin;
 uniform float uCarotene;
@@ -381,7 +398,19 @@ float tone = texture2D( tSkinMicro, microUv * 0.21 + 0.71 ).a - 0.5;
 // Centimetre-scale unevenness (sun damage, capillaries) grows with age and
 // stays visible at medium-shot distance where pores are filtered out.
 float toneCm = texture2D( tSkinMicro, microUv * 0.061 + 0.29 ).a - 0.5;
-albedo *= 1.0 + tone * 0.1 * ( 1.0 - lips ) + toneCm * ( 0.07 + 0.08 * uAge ) * ( 1.0 - lips );
+float photoOn = uPhotoAmt * uPhotoReady;
+// The photo carries real unevenness: the procedural stand-ins step back.
+albedo *= 1.0 + ( tone * 0.1 + toneCm * ( 0.07 + 0.08 * uAge ) ) * ( 1.0 - lips ) * ( 1.0 - 0.6 * photoOn );
+// Photo-derived fine structure (pores at photo scale, capillaries, mottling,
+// fine lines, lip texture) multiplied on in log space, so the chromophore
+// model above keeps the per-persona tone. Weaker on the scalp (the source
+// skins carry stubble there) and fading out down the neck towards the chest
+// material, which has no photo layer.
+vec3 photoD = skinPhotoDetail( vUv );
+float photoAmt = photoOn * ( 1.0 - 0.8 * smoothstep( 0.15, 0.55, maps2.r ) ) * ( 1.0 - 0.3 * lips )
+    * ( 1.0 - smoothstep( -0.095, -0.14, vRest.y ) );
+albedo *= exp( photoD * photoAmt );
+float skinPhotoLum = dot( photoD, vec3( 0.3, 0.55, 0.15 ) ) * photoAmt;
 // Optional subtle lip colour (makeup) on top of the natural vermilion.
 albedo = mix( albedo, uLipColor, lips * uMakeup * 0.18 );
 
@@ -434,6 +463,9 @@ roughnessFactor += skinCavity * 0.08 * skinMicroFade + uMicroStrength * ( 0.03 +
 roughnessFactor += uAge * 0.04;
 // Patchy oil / dryness breaks the highlight up at medium distance.
 roughnessFactor *= 1.0 + toneCm * 0.35 - tone * 0.2;
+// Photo detail breaks the sheen up: darker structure (pores, lines,
+// blotches) is matte, brighter skin between them slightly glossier.
+roughnessFactor *= 1.0 - clamp( skinPhotoLum, -0.25, 0.25 ) * 1.2;
 roughnessFactor = clamp( roughnessFactor, 0.22, 0.9 );
 `;
 
@@ -480,7 +512,13 @@ skinMidNormal = normal;
     vec2 nMicro2 = texture2D( tSkinMicro, mat2( 0.8, 0.6, -0.6, 0.8 ) * microUv * 2.3 + 0.17 ).xy * 2.0 - 1.0;
     // Mid-frequency relief (1-3 mm skin texture), visible at broadcast distance.
     vec2 nMeso = texture2D( tSkinMicro, mat2( 0.6, -0.8, 0.8, 0.6 ) * microUv * 0.31 + 0.53 ).xy * 2.0 - 1.0;
-    vec2 detail = nMacro - wrinkleGrad + nMeso * ( 0.18 + 0.14 * uAge ) * poreMask * ( 1.0 - skinInterior );
+    // Relief from the photo detail (darker = lower), forward differences.
+    vec2 ptex = vec2( 1.5 / 2048.0, 1.5 / 1024.0 );
+    vec3 lumW = vec3( 0.3, 0.55, 0.15 );
+    float pH0 = dot( photoD, lumW );
+    vec2 photoGrad = vec2( dot( skinPhotoDetail( vUv + vec2( ptex.x, 0.0 ) ), lumW ) - pH0,
+        dot( skinPhotoDetail( vUv + vec2( 0.0, ptex.y ) ), lumW ) - pH0 ) * 2.2 * photoAmt;
+    vec2 detail = nMacro - wrinkleGrad - photoGrad + nMeso * ( 0.18 + 0.14 * uAge ) * poreMask * ( 1.0 - skinInterior );
     vec2 xy = detail + ( nMicro + nMicro2 * 0.5 ) * microAmt;
     normal = normalize( tbn * vec3( xy, 1.0 ) );
     // Scattering normals: red sees only the macro shape, green half the folds.
@@ -731,4 +769,5 @@ export function applySkinPersona(s, persona) {
     // subcutaneous fat, skincare); men keep the full age term.
     s.uAge.value = Math.min(1, 0.1 + persona.ageT * (persona.female ? 0.6 : 0.95));
     s.uMicroStrength.value = 0.34 + persona.ageT * 0.16 + (persona.female ? -0.06 : 0.04);
+    applyPhotoSkin(s, persona);
 }
