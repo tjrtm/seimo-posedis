@@ -17,6 +17,8 @@ const CACHE_LIMIT = 4;           // ~11 MB GPU each (2048x1024 + mips)
 
 let neutralTexture = null;
 const cache = new Map();         // stem -> Promise<THREE.Texture|null>
+const loaded = new Map();        // stem -> THREE.Texture (settled cache entries)
+const FADE_MS = 300;
 const failed = new Set();
 
 export function neutralPhotoTexture() {
@@ -52,6 +54,7 @@ export function photoSkinChoice(persona) {
 }
 
 function loadPhoto(stem) {
+    if (failed.has(stem)) return Promise.resolve(null);    // no retry storm
     if (cache.has(stem)) {
         const p = cache.get(stem);
         cache.delete(stem);
@@ -62,11 +65,12 @@ function loadPhoto(stem) {
         new THREE.TextureLoader().load(ASSET_BASE + stem + '.jpg', tex => {
             tex.colorSpace = THREE.NoColorSpace;
             tex.anisotropy = 8;
+            if (cache.get(stem) === p) loaded.set(stem, tex);
             resolve(tex);
         }, undefined, () => {
-            failed.add(stem);
-            cache.delete(stem);       // retried on a later speaker change
-            console.warn('Photo skin detail unavailable, using procedural skin: ' + stem);
+            if (!failed.size) console.warn('Photo skin detail unavailable, using procedural skin: ' + stem);
+            failed.add(stem);         // one warning per session; not retried
+            cache.delete(stem);
             resolve(null);
         });
     });
@@ -74,6 +78,7 @@ function loadPhoto(stem) {
     while (cache.size > CACHE_LIMIT) {
         const [oldStem, oldPromise] = cache.entries().next().value;
         cache.delete(oldStem);
+        loaded.delete(oldStem);
         oldPromise.then(tex => { if (tex) tex.dispose(); });
     }
     return p;
@@ -89,18 +94,42 @@ export function applyPhotoSkin(uniforms, persona) {
     const choice = photoSkinChoice(persona);
     const token = {};
     uniforms.tPhotoA.userData = token;
+    const show = (ta, tb) => {
+        uniforms.tPhotoA.value = ta;
+        uniforms.tPhotoB.value = tb;
+        uniforms.uPhotoMix.value = choice.mix;
+    };
+    const pa = loadPhoto(choice.a), pb = loadPhoto(choice.b);
+    // Cached maps go in with the new face itself (no procedural frame).
+    if (loaded.has(choice.a) && loaded.has(choice.b)) {
+        show(loaded.get(choice.a), loaded.get(choice.b));
+        uniforms.uPhotoReady.value = 1;
+        globalThis.__seimasPhotoSkinPending = Promise.resolve(true);
+        return globalThis.__seimasPhotoSkinPending;
+    }
     uniforms.uPhotoReady.value = 0;
-    const pending = Promise.all([loadPhoto(choice.a), loadPhoto(choice.b)]).then(([ta, tb]) => {
+    const started = performance.now();
+    const pending = Promise.all([pa, pb]).then(([ta, tb]) => {
         if (uniforms.tPhotoA.userData !== token) return false;      // superseded
         if (!ta || !tb) {
             uniforms.tPhotoA.value = neutralPhotoTexture();
             uniforms.tPhotoB.value = neutralPhotoTexture();
             return false;
         }
-        uniforms.tPhotoA.value = ta;
-        uniforms.tPhotoB.value = tb;
-        uniforms.uPhotoMix.value = choice.mix;
-        uniforms.uPhotoReady.value = 1;
+        show(ta, tb);
+        // Maps that arrive once the face is on screen fade in instead of
+        // popping (captures take them at full strength straight away).
+        if (globalThis.__SEIMAS_HEAD3D_CAPTURE__ || performance.now() - started < 50 || typeof requestAnimationFrame !== 'function') {
+            uniforms.uPhotoReady.value = 1;
+        } else {
+            const t0 = performance.now();
+            const step = () => {
+                if (uniforms.tPhotoA.userData !== token) return;
+                uniforms.uPhotoReady.value = Math.min(1, (performance.now() - t0) / FADE_MS);
+                if (uniforms.uPhotoReady.value < 1) requestAnimationFrame(step);
+            };
+            requestAnimationFrame(step);
+        }
         return true;
     });
     // Test hook: automated screenshots wait for this before rendering.
