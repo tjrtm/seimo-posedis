@@ -260,8 +260,8 @@ void RE_Direct_Skin( const in IncidentLight directLight, const in vec3 geometryP
     // Thin-tissue transmission (back/rim light through ears and nostrils).
     vec3 Lt = normalize( L + skinSmoothNormal * 0.35 );
     float back = pow( saturate( dot( geometryViewDir, -Lt ) ), 3.0 ) * 0.8 + saturate( -nlR ) * 0.08;
-    vec3 transTint = skinAlbedo * vec3( 1.0, 0.32, 0.22 );
-    reflectedLight.directDiffuse += directLight.color * back * skinThin * uTranslucency * transTint * 0.38;
+    vec3 transTint = skinAlbedo * vec3( 0.95, 0.38, 0.3 );
+    reflectedLight.directDiffuse += directLight.color * back * skinThin * uTranslucency * transTint * 0.3;
 }
 #undef RE_Direct
 #define RE_Direct RE_Direct_Skin
@@ -269,8 +269,35 @@ void RE_Direct_Skin( const in IncidentLight directLight, const in vec3 geometryP
 
 // Shadowed key light: red-shifted penumbra (light scattering under the edge).
 const SKIN_SHADOW_SEARCH = 'directLight.color *= ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;';
+// The stock PCF filter takes 5 rotated taps; over a wide radius that shows as
+// a per-pixel dither in skin shadows. Skin uses 16 taps instead.
+const SKIN_SHADOW_PARS = /* glsl */`
+#include <shadowmap_pars_fragment>
+#if defined( USE_SHADOWMAP ) && defined( SHADOWMAP_TYPE_PCF )
+float skinShadow( sampler2DShadow shadowMap, vec2 shadowMapSize, float shadowIntensity, float shadowBias, float shadowRadius, vec4 shadowCoord ) {
+    shadowCoord.xyz /= shadowCoord.w;
+    #ifdef USE_REVERSED_DEPTH_BUFFER
+        shadowCoord.z -= shadowBias;
+    #else
+        shadowCoord.z += shadowBias;
+    #endif
+    if ( shadowCoord.x < 0.0 || shadowCoord.x > 1.0 || shadowCoord.y < 0.0 || shadowCoord.y > 1.0 || shadowCoord.z > 1.0 ) return 1.0;
+    vec2 radius = shadowRadius / shadowMapSize;
+    float phi = interleavedGradientNoise( gl_FragCoord.xy ) * PI2;
+    float shadow = 0.0;
+    for ( int k = 0; k < 16; k ++ ) {
+        shadow += texture( shadowMap, vec3( shadowCoord.xy + vogelDiskSample( k, 16, phi ) * radius, shadowCoord.z ) );
+    }
+    return mix( 1.0, shadow / 16.0, shadowIntensity );
+}
+#define SKIN_GET_SHADOW skinShadow
+#else
+#define SKIN_GET_SHADOW getShadow
+#endif
+`;
+
 const SKIN_SHADOW_REPLACE = /* glsl */`{
-            float sh = ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;
+            float sh = ( directLight.visible && receiveShadow ) ? SKIN_GET_SHADOW( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;
             float pen = sh * ( 1.0 - sh ) * 4.0;
             directLight.color *= clamp( vec3( sh ) + pen * vec3( 0.16, 0.03, 0.0 ) * ( 1.0 - skinInterior ), 0.0, 1.0 );
         }`;
@@ -441,7 +468,7 @@ skinMidNormal = normal;
     // shading under a high key light stays continuous across the neckline.
     if ( skinNeckEdge > 0.0 ) {
         vec3 upV = normalize( ( viewMatrix * vec4( 0.0, 1.0, 0.0, 0.0 ) ).xyz );
-        float tilt = skinNeckEdge * skinNeckEdge * 0.55;
+        float tilt = skinNeckEdge * skinNeckEdge * 0.38;
         normal = normalize( normal + upV * tilt );
         skinSmoothNormal = normalize( skinSmoothNormal + upV * tilt );
         skinMidNormal = normalize( skinMidNormal + upV * tilt );
@@ -491,6 +518,7 @@ export function createSkinMaterial(textures, deformUniforms) {
             ['#include <roughnessmap_fragment>', SKIN_ROUGHNESS],
             ['#include <normal_fragment_maps>', SKIN_NORMAL],
             ['#include <aomap_fragment>', SKIN_AO],
+            ['#include <shadowmap_pars_fragment>', SKIN_SHADOW_PARS],
             ['#include <opaque_fragment>', '#include <opaque_fragment>\nif ( uSkinDebug > 0.5 ) gl_FragColor = vec4( skinDebugColor, 1.0 );']
         ],
         onShader(shader) {
@@ -622,7 +650,8 @@ export function createChestSkinMaterial(textures, persona = null, sharedUniforms
             .replace('#include <color_fragment>', CHEST_ALBEDO)
             .replace('#include <roughnessmap_fragment>', CHEST_ROUGHNESS)
             .replace('#include <normal_fragment_maps>', CHEST_NORMAL)
-            .replace('#include <aomap_fragment>', SKIN_AO);
+            .replace('#include <aomap_fragment>', SKIN_AO)
+            .replace('#include <shadowmap_pars_fragment>', SKIN_SHADOW_PARS);
         const chunk = THREE.ShaderChunk.lights_fragment_begin;
         if (chunk.includes(SKIN_SHADOW_SEARCH)) {
             fs = fs.replace('#include <lights_fragment_begin>', chunk.replace(SKIN_SHADOW_SEARCH, SKIN_SHADOW_REPLACE));

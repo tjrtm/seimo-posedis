@@ -619,7 +619,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
     const rollX = y => {
         if (!lapels && female) {
             // Collarless blazer: soft curve from the neck side to the top button.
-            const u = clamp((-0.128 - y) / (-0.128 - breakY), 0, 1);
+            const u = clamp((-0.146 - y) / (-0.146 - breakY), 0, 1);
             return (nA + 0.022) * Math.pow(1 - u, 0.62) * (1 - 0.1 * Math.sin(u * Math.PI));
         }
         const gx = (nA + 0.0) * (female ? 1.04 : 1.0);
@@ -721,7 +721,14 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         if (top === 'blouse') return (nA + 0.006) * smoothstep(-0.228, -0.125, y);
         return 0;
     };
-    const crewTop = phi => lerp(-0.152, -0.12, Math.pow(hb(phi), 0.7));
+    // Neckline heights: low at the front, on the trapezius at the sides and
+    // rising only right behind the neck (corners must not show above the
+    // shoulders in a frontal view).
+    const necklineY = (front, side, back) => phi => {
+        const a = Math.abs(Math.atan2(Math.sin(phi), Math.cos(phi)));
+        return front + (side - front) * smoothstep(0, 1.5, a) + (back - side) * smoothstep(2.2, Math.PI, a);
+    };
+    const crewTop = necklineY(-0.152, -0.137, -0.128);
     {
         // Front panel(s) inside the jacket; sides reach under the collar.
         const halves = vOpen(-0.15) > 0 ? [-1, 1] : [0];
@@ -730,7 +737,11 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
                 // Columns: phi from the opening edge (or centre) to the side.
                 let phiIn, phiOut;
                 const yProbe = lerp(-0.12, yBottom, u);
-                if (side === 0) { phiIn = -1.9; phiOut = 1.9; } else {
+                if (side === 0) {
+                    // A crew top is a closed tube (its neckline shows all round).
+                    const span = top === 'crew' ? Math.PI : 1.9;
+                    phiIn = -span; phiOut = span;
+                } else {
                     phiIn = torso.phiForX(yProbe, vOpen(yProbe), 0.002) - (yProbe < -0.215 ? 0.08 : 0);
                     phiOut = 1.9;
                 }
@@ -764,8 +775,8 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
             // Ribbed neckband.
             add(fixWinding(gridGeometry(4, 72, (u, v, p) => {
                 const phi = (v - 0.5) * 2 * Math.PI;
-                const y = crewTop(phi) - u * 0.011;
-                torso.point(y, phi, 0.0028 + 0.0012 * Math.sin(u * Math.PI), p);
+                const y = crewTop(phi) - u * 0.008;
+                torso.point(y, phi, 0.0019 + 0.0008 * Math.sin(u * Math.PI), p);
                 return 0.85 + 0.15 * Math.sin(u * Math.PI);
             }, uv, shirtTile), torso), shirtMat, 'neckband');
         }
@@ -967,6 +978,9 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         return off;
     };
     const tmpV = new THREE.Vector3();
+    // Collarless blazer neckline: sits at the base of the neck (on the
+    // trapezius at the sides), a little higher behind.
+    const collarlessTop = necklineY(-0.149, -0.139, -0.132);
     const jacketPoint = (y, phi, extra, out) => torso.point(y, phi, jacketOffset(y, phi) + extra, out);
 
     {
@@ -991,7 +1005,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
                 const edge = edgeAt(y);
                 phi = edge + v * (Math.PI * 2 - 2 * edge);
                 const vv = phiToV(Math.abs(Math.atan2(Math.sin(phi), Math.cos(phi))), phiF0);
-                const topY = lapels ? collarFoldY(vv) - 0.001 : lerp(-0.128, -0.125, hb(phi));
+                const topY = lapels ? collarFoldY(vv) - 0.001 : collarlessTop(phi);
                 y = lerp(Math.min(topY, -0.105), yBottom, u);
             }
             jacketPoint(y, phi, 0, p);
@@ -1108,7 +1122,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         for (const side of [-1, 1]) {
             const pts = [];
             for (let i = 0; i <= 60; i++) {
-                const y = lerp(-0.124, Math.max(breakY, yBottom + 0.03), i / 60);
+                const y = lerp(-0.1475, Math.max(breakY, yBottom + 0.03), i / 60);
                 const phi = side * torso.phiForX(y, rollX(y), JACKET_OFFSET);
                 pts.push(jacketPoint(y, phi, 0.001, new THREE.Vector3()));
             }
@@ -1116,9 +1130,9 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         }
         // Back neckline band.
         add(fixWinding(gridGeometry(3, 64, (u, v, p) => {
-            const edge = torso.phiForX(-0.126, rollX(-0.126), JACKET_OFFSET);
+            const edge = torso.phiForX(-0.146, rollX(-0.146), JACKET_OFFSET);
             const phi = edge + v * (Math.PI * 2 - 2 * edge);
-            const y = lerp(-0.124, -0.135, u) + 0.003 * hb(phi);
+            const y = collarlessTop(phi) + 0.0015 - u * 0.01;
             jacketPoint(y, phi, 0.001 + 0.0015 * Math.sin(u * Math.PI), p);
             return 0.85;
         }, uv, jTile), torso), jacketMat, 'jacket-neckline');
@@ -1238,7 +1252,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         const edgeY = phi => {
             if (top === 'shirt') return bandTop(phi);
             if (top === 'crew') return crewTop(phi);
-            return lapels ? collarFoldY(phiToV(Math.abs(phi), phiF0)) : -0.124;
+            return lapels ? collarFoldY(phiToV(Math.abs(phi), phiF0)) : collarlessTop(phi);
         };
         const height = 0.022;
         const g = gridGeometry(10, 72, (u, v, p) => {

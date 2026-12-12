@@ -277,7 +277,7 @@ export class HeadRenderer {
             key, info, persona, partial,
             gen: this._buildSpeaker(persona, partial),
             built: null, callbacks: [],
-            started: performance.now(), cpuMs: 0, longestMs: 0, slices: 0, frames: 0
+            started: performance.now(), cpuMs: 0, longestMs: 0, slices: 0, frames: 0, stepMs: {}
         };
     }
 
@@ -335,6 +335,8 @@ export class HeadRenderer {
             job.cpuMs += d;
             job.slices++;
             job.longestMs = Math.max(job.longestMs, d);
+            const label = step.done ? 'final' : String(step.value);
+            job.stepMs[label] = Math.max(job.stepMs[label] || 0, Math.round(d));
             if (step.done) {
                 job.built = step.value;
                 job.gen = null;
@@ -387,6 +389,7 @@ export class HeadRenderer {
             swapMs: Math.round(now - t),
             swapInMs: Math.round(this.lastSwapInMs || 0),
             frames: job.frames,
+            stepMs: job.stepMs,
             latencyMs: Math.round(now - (job.requested || job.started))
         };
         this.lastBuildMs = job.cpuMs;
@@ -421,8 +424,7 @@ export class HeadRenderer {
             if (this._dissolveEl && this._dissolveEl.parentNode) this._dissolveEl.parentNode.removeChild(this._dissolveEl);
             this._dissolveEl = snap;
             this.container.appendChild(snap);
-            this._swapIn(built);
-            this.renderFrame(0);
+            this._swapIn(built);   // the new head renders on the next frame, under the snapshot
             let fired = false;
             const midpoint = () => {
                 if (fired) return;
@@ -571,7 +573,12 @@ export class HeadRenderer {
         for (const root of roots) holder.add(root);
         let compiled = false;
         try {
-            this.renderer.compileAsync(holder, this.camera, this.scene).then(() => { compiled = true; }, () => { compiled = true; });
+            if (this.renderer.extensions.has('KHR_parallel_shader_compile')) {
+                this.renderer.compileAsync(holder, this.camera, this.scene).then(() => { compiled = true; }, () => { compiled = true; });
+            } else {
+                this.renderer.compile(holder, this.camera, this.scene);
+                compiled = true;
+            }
         } catch (error) {
             compiled = true;
         }
@@ -947,7 +954,9 @@ export class HeadRenderer {
         const bs = frame.blendshapes || {};
         const jawScale = 0.9;
         // Slight resting upper-lid droop: the source rig's neutral eyes are wide open.
-        const lidRest = 0.2;
+        // Fades as the gaze drops: eyeLookDown already lowers the lids.
+        const lookDown = Math.max(+bs.eyeLookDownLeft || 0, +bs.eyeLookDownRight || 0);
+        const lidRest = 0.2 * (1 - Math.min(1, lookDown * 1.5));
         // Lids move together (only a trace of per-side difference survives),
         // so expression noise never leaves one eye half-closed.
         const blinkAvg = ((+bs.eyeBlinkLeft || 0) + (+bs.eyeBlinkRight || 0)) * 0.5;
