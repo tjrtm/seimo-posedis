@@ -6,6 +6,8 @@
 const NECK_A = 0.06;
 const NECK_B = 0.059;
 const NECK_CZ = -0.0065;
+// Top of the neck-column clamp (just below the jaw angle).
+const NECK_CLAMP_TOP = -0.07;
 
 function gauss3(x, y, z, cx, cy, cz, r) {
     const dx = x - cx, dy = y - cy, dz = z - cz;
@@ -148,6 +150,7 @@ export function sculptIdentity(positions, normals, ranges, persona) {
     const eyeStart = ranges.eyeball_left[0];
     const eyeEnd = ranges.eyeball_right[1];
     const count = positions.length / 3;
+    const faceEnd = ranges.face[1];
     const age = persona.ageT;
     for (let i = 0; i < count; i++) {
         const o = i * 3;
@@ -237,13 +240,30 @@ export function sculptIdentity(positions, normals, ranges, persona) {
         // The source mesh flares into the trapezius below the collar line;
         // fold that skirt into a plain neck column so the procedural
         // shoulders and clothing define the silhouette.
-        if (isSkin && y < -0.102) {
-            const k = smoothstep(-0.102, -0.125, y);
+        // The flare starts higher at the back and sides (the trapezius
+        // slope) than at the front, and identity modes (strongly the female
+        // dimorphism shift) raise it further: above the old fold line it
+        // stuck out sideways below the ears as triangular "fins". The clamp
+        // therefore starts just under the jaw angle, behind the jaw only
+        // (the chin, jaw line and throat are never touched).
+        if (isSkin && y < NECK_CLAMP_TOP) {
             const dz = z - NECK_CZ;
-            const r = Math.hypot(x / (NECK_A * b.neck), dz / (NECK_B * b.neck));
+            const k = smoothstep(-0.102, -0.125, y);
+            // Face-region vertices (jaw angle, submental skin) only from lower
+            // down; the flare itself is head/neck-region skin.
+            const top = i < faceEnd ? smoothstep(-0.088, -0.1, y) : smoothstep(NECK_CLAMP_TOP, NECK_CLAMP_TOP - 0.012, y);
+            // Beside and behind the neck: full clamp; in front (within ~45
+            // degrees of the midline) the jaw and chin overhang the neck and
+            // stay as they are until the collar line.
+            const behind = 1 - (1 - smoothstep(0.6, 0.95, Math.atan2(Math.abs(x), dz))) * (1 - k);
+            // The nape slopes back under the occiput: deeper ellipse behind
+            // above the collar line, so only the lateral flare is removed.
+            const back = dz < 0 ? 1 + 0.3 * (1 - k) : 1;
+            const r = Math.hypot(x / (NECK_A * b.neck), dz / (NECK_B * b.neck * back));
             const limit = 1.0 + 0.04 * k;
-            if (r > limit) {
-                const f = 1 + (limit / r - 1) * Math.min(1, k * 1.6 + 0.3);
+            if (r > limit && behind > 0) {
+                const strength = Math.max(0.95 * top, Math.min(1, k * 1.6 + 0.3) * smoothstep(-0.1, -0.104, y));
+                const f = 1 + (limit / r - 1) * strength * behind;
                 x *= f;
                 z = NECK_CZ + dz * f;
             }

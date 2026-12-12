@@ -123,6 +123,52 @@ vec3 mouthCavityBounce( float F, float open ) {
 `;
 export const MOUTH_CAVITY_PARS = 'uniform vec3 uMouthKey;\n' + MOUTH_CAVITY_GLSL;
 
+// Soft key-light shadow shared by every head material that receives it. The
+// stock PCF filter takes 5 rotated taps; over the key's wide radius that
+// shows as a per-pixel dither, which on the bright, smooth sclera reads as a
+// regular halftone grid. 16 Vogel taps (same rotation noise) instead.
+export const SOFT_SHADOW_SEARCH = 'getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize';
+export const SOFT_SHADOW_PARS = /* glsl */`
+#include <shadowmap_pars_fragment>
+#if defined( USE_SHADOWMAP ) && defined( SHADOWMAP_TYPE_PCF )
+float seimasSoftShadow( sampler2DShadow shadowMap, vec2 shadowMapSize, float shadowIntensity, float shadowBias, float shadowRadius, vec4 shadowCoord ) {
+    shadowCoord.xyz /= shadowCoord.w;
+    #ifdef USE_REVERSED_DEPTH_BUFFER
+        shadowCoord.z -= shadowBias;
+    #else
+        shadowCoord.z += shadowBias;
+    #endif
+    if ( shadowCoord.x < 0.0 || shadowCoord.x > 1.0 || shadowCoord.y < 0.0 || shadowCoord.y > 1.0 || shadowCoord.z > 1.0 ) return 1.0;
+    vec2 radius = shadowRadius / shadowMapSize;
+    float phi = interleavedGradientNoise( gl_FragCoord.xy ) * PI2;
+    float shadow = 0.0;
+    for ( int k = 0; k < 16; k ++ ) {
+        shadow += texture( shadowMap, vec3( shadowCoord.xy + vogelDiskSample( k, 16, phi ) * radius, shadowCoord.z ) );
+    }
+    return mix( 1.0, shadow / 16.0, shadowIntensity );
+}
+#define SEIMAS_GET_SHADOW seimasSoftShadow
+#else
+#define SEIMAS_GET_SHADOW getShadow
+#endif
+`;
+
+/**
+ * fragmentReplace entry + onShader hook giving a patched material the soft
+ * 16-tap key shadow (lights_fragment_begin is expanded and its directional
+ * getShadow call swapped).
+ */
+export const SOFT_SHADOW_REPLACE = ['#include <shadowmap_pars_fragment>', SOFT_SHADOW_PARS];
+export function softenKeyShadow(shader) {
+    const chunk = THREE.ShaderChunk.lights_fragment_begin;
+    if (!chunk.includes(SOFT_SHADOW_SEARCH)) {
+        console.warn('Head shader patch target missing: directional getShadow');
+        return;
+    }
+    shader.fragmentShader = shader.fragmentShader.replace('#include <lights_fragment_begin>',
+        chunk.split(SOFT_SHADOW_SEARCH).join('SEIMAS_GET_SHADOW( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize'));
+}
+
 /**
  * Patches a built-in material so that it follows the head pose (neck bend,
  * eye rotation). `extra` lets callers inject more code:

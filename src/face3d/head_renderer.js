@@ -25,6 +25,9 @@ import { IdleFaceDriver } from './idle_driver.js';
 
 // Resting mouth-corner tone added to every frame (see _applyFrame).
 const RESTING_SMILE = 0.06;
+// Look-down lid follow (see _applyFrame): weight w -> w * (GAIN - EASE * w).
+const LID_FOLLOW_GAIN = 0.9;
+const LID_FOLLOW_EASE = 0.35;
 
 const ASSET_BASE = (import.meta.env?.BASE_URL || '/') + 'legacy/face_assets/';
 const MAX_DPR = 2;
@@ -1069,6 +1072,14 @@ export class HeadRenderer {
             // Resting muscle tone: the source neutral has slightly downturned
             // mouth corners, which reads as a sulking mannequin at rest.
             if (entry.name === 'mouthSmileLeft' || entry.name === 'mouthSmileRight') w += RESTING_SMILE;
+            if (entry.name === 'eyeLookDownLeft' || entry.name === 'eyeLookDownRight') {
+                // The source rig's look-down lid travel assumes a larger eye
+                // rotation than the gaze pitch the engine drives (0.5 rad at
+                // full weight), so at full weight the lowered lid sinks behind
+                // the cornea and the iris shows through it as a dark patch.
+                // Ease the lid travel off as the gaze drops.
+                w *= LID_FOLLOW_GAIN - LID_FOLLOW_EASE * Math.min(1, Math.max(0, w));
+            }
             if (entry.name === 'jawOpen' || entry.name === 'mouthClose') w *= jawScale;
             else if (entry.name === 'eyeBlinkLeft' || entry.name === 'eyeBlinkRight') {
                 w = blinkAvg + (w - blinkAvg) * 0.2;

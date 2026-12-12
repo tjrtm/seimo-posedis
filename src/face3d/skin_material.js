@@ -16,8 +16,8 @@
 //  * texture-space ray-traced ambient occlusion with a scattering tint, used
 //    for diffuse and specular occlusion (eye sockets, nostrils, lip corners).
 import * as THREE from 'three';
-import { neutralPhotoTexture, applyPhotoSkin } from './photo_skin.js';
-import { patchHeadMaterial, MOUTH_FWD_VARYING, MOUTH_FWD_VERTEX, MOUTH_CAVITY_PARS } from './shader_lib.js';
+import { neutralPhotoTexture, neutralSmearTexture, applyPhotoSkin } from './photo_skin.js';
+import { patchHeadMaterial, MOUTH_FWD_VARYING, MOUTH_FWD_VERTEX, MOUTH_CAVITY_PARS, SOFT_SHADOW_PARS } from './shader_lib.js';
 
 // --------------------------------------------------------------- LUT ----
 // Sum-of-Gaussians skin diffusion profile (variance mm^2, RGB weights).
@@ -133,6 +133,13 @@ export function createSkinUniforms(textures) {
         uPhotoAmt: { value: 1.0 },
         uPhotoReady: { value: 0 },
         uPhotoYouth: { value: 0 },
+        // Where the photo transfer smeared its source (0 clean .. 1 streaks).
+        tPhotoSmear: { value: neutralSmearTexture() },
+        // Vermilion colour strength (persona: sex, age, variation) and the
+        // persona's true age (0 young .. 1 old) / sex for spots and lips.
+        uLipTone: { value: 0.5 },
+        uAgeT: { value: 0.3 },
+        uFemale: { value: 0 },
         // Lowest point of the neck's front (set per speaker): chest skin
         // just below a high neck rim gets a soft contact shade.
         uNeckRimY: { value: -0.2 }
@@ -143,6 +150,8 @@ const SKIN_VERTEX_PARS = /* glsl */`
 varying float vPart;
 varying vec3 vRest;
 varying vec3 vEyeRel;
+varying vec3 vRestAxX;
+varying vec3 vRestAxY;
 ` + MOUTH_FWD_VARYING;
 
 // vEyeRel: rest position relative to the nearer eyeball centre (lid margin
@@ -154,6 +163,11 @@ vRest = position;
     vec3 eL = position - uEyeCenter[0];
     vec3 eR = position - uEyeCenter[1];
     vEyeRel = dot( eL, eL ) < dot( eR, eR ) ? eL : eR;
+    // Rest-pose x / y axes in view space: procedural relief defined in rest
+    // coordinates (lip lines) is turned into a view-space normal offset.
+    mat3 headR = seimasRot( uHeadEuler * seimasHeadWeight( position ) );
+    vRestAxX = normalize( normalMatrix * ( headR * vec3( 1.0, 0.0, 0.0 ) ) );
+    vRestAxY = normalize( normalMatrix * ( headR * vec3( 0.0, 1.0, 0.0 ) ) );
 }
 ` + MOUTH_FWD_VERTEX;
 
@@ -277,6 +291,62 @@ float skinGGX(float rough, float widen, float dotNL, float dotNV, float dotNH) {
 }
 `;
 
+// Head-only fragment declarations (the chest material shares the rest).
+const SKIN_HEAD_PARS = /* glsl */`
+varying vec3 vEyeRel;
+varying vec3 vRestAxX;
+varying vec3 vRestAxY;
+uniform sampler2D tPhotoSmear;
+uniform float uLipTone;
+uniform float uAgeT;
+uniform float uFemale;
+// Lip lines: relief slope in rest x / y (metres per metre) and line
+// strength (0..1) for the albedo and roughness.
+vec2 skinLipGrad = vec2( 0.0 );
+float skinLipLines = 0.0;
+
+float skinHash1( float n ) { return fract( sin( n * 127.1 ) * 43758.5453 ); }
+float skinHash3( vec3 p ) { return fract( sin( dot( p, vec3( 127.1, 311.7, 74.7 ) ) ) * 43758.5453 ); }
+
+// Lip lines: fine furrows across the vermilion, perpendicular to its border,
+// so they fan out from a point beyond the parting line (below it for the
+// upper lip, above it for the lower). Not periodic: each furrow has its own
+// position, width, depth and length (it fades out before the border at a
+// random point of the lip mask), and a finer, shallower second family sits
+// between them. fw: pixel footprint (m); furrows narrower than it are
+// widened with their depth reduced to keep the same area (no aliasing).
+float skinLipLineField( vec2 p, float lower, float lipMask, float fw ) {
+    vec2 P = vec2( 0.0, -0.0335 + ( lower > 0.5 ? 0.022 : -0.022 ) );
+    vec2 d = p - P;
+    float rad = length( d );
+    float phi = atan( d.x, abs( d.y ) );
+    phi += 0.006 * sin( rad * 1900.0 + phi * 23.0 );            // gently wavy
+    float h = 0.0;
+    for ( int o = 0; o < 2; o ++ ) {
+        float fo = float( o );
+        float freq = o == 0 ? 44.0 : 103.0;
+        float u = phi * freq + 13.7 * fo + lower * 71.3;
+        float c = floor( u );
+        float f = u - c;
+        float spacing = rad / freq;
+        for ( int k = -1; k <= 1; k ++ ) {
+            float id = c + float( k ) + fo * 211.0 + lower * 503.0;
+            float r1 = skinHash1( id );
+            float r2 = skinHash1( id + 17.3 );
+            float r3 = skinHash1( id + 41.1 );
+            float r4 = skinHash1( id + 7.7 );
+            float dist = ( f - float( k ) - 0.1 - 0.8 * r1 ) * spacing;
+            float w = ( 0.07 + 0.09 * r2 ) * spacing;
+            float we = sqrt( w * w + fw * fw * 0.35 );
+            float len = smoothstep( 0.15 + 0.6 * r3, 0.35 + 0.6 * r3, lipMask );
+            float depth = ( r4 < 0.15 ? 0.25 : 0.45 + 0.55 * r4 ) * ( o == 0 ? 1.0 : 0.45 );
+            h -= depth * len * ( w / we ) * exp( - dist * dist / ( we * we ) );
+        }
+    }
+    return h;
+}
+`;
+
 // Direct lighting: pre-integrated SSS diffuse + dual-lobe specular + transmission.
 const SKIN_DIRECT = /* glsl */`
 #include <lights_physical_pars_fragment>
@@ -332,32 +402,8 @@ void RE_Direct_Skin( const in IncidentLight directLight, const in vec3 geometryP
 
 // Shadowed key light: red-shifted penumbra (light scattering under the edge).
 const SKIN_SHADOW_SEARCH = 'directLight.color *= ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;';
-// The stock PCF filter takes 5 rotated taps; over a wide radius that shows as
-// a per-pixel dither in skin shadows. Skin uses 16 taps instead.
-const SKIN_SHADOW_PARS = /* glsl */`
-#include <shadowmap_pars_fragment>
-#if defined( USE_SHADOWMAP ) && defined( SHADOWMAP_TYPE_PCF )
-float skinShadow( sampler2DShadow shadowMap, vec2 shadowMapSize, float shadowIntensity, float shadowBias, float shadowRadius, vec4 shadowCoord ) {
-    shadowCoord.xyz /= shadowCoord.w;
-    #ifdef USE_REVERSED_DEPTH_BUFFER
-        shadowCoord.z -= shadowBias;
-    #else
-        shadowCoord.z += shadowBias;
-    #endif
-    if ( shadowCoord.x < 0.0 || shadowCoord.x > 1.0 || shadowCoord.y < 0.0 || shadowCoord.y > 1.0 || shadowCoord.z > 1.0 ) return 1.0;
-    vec2 radius = shadowRadius / shadowMapSize;
-    float phi = interleavedGradientNoise( gl_FragCoord.xy ) * PI2;
-    float shadow = 0.0;
-    for ( int k = 0; k < 16; k ++ ) {
-        shadow += texture( shadowMap, vec3( shadowCoord.xy + vogelDiskSample( k, 16, phi ) * radius, shadowCoord.z ) );
-    }
-    return mix( 1.0, shadow / 16.0, shadowIntensity );
-}
-#define SKIN_GET_SHADOW skinShadow
-#else
-#define SKIN_GET_SHADOW getShadow
-#endif
-`;
+// Soft 16-tap filter shared with the eyes and mouth (shader_lib).
+const SKIN_SHADOW_PARS = SOFT_SHADOW_PARS + '#define SKIN_GET_SHADOW SEIMAS_GET_SHADOW\n';
 
 const SKIN_SHADOW_REPLACE = /* glsl */`{
             float sh = ( directLight.visible && receiveShadow ) ? SKIN_GET_SHADOW( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;
@@ -421,7 +467,8 @@ float eyeFront = smoothstep( 0.002, 0.009, vEyeRel.z ) * smoothstep( 0.0139, 0.0
 // Lower lid only: the upper lid's fold lies against the eyeball in the rest
 // pose and unfolds over it in a blink, so a rest-space mask would turn the
 // whole closing lid wet (its waterline is hidden by the lashes anyway).
-float eyeMargin = ( 1.0 - smoothstep( 0.015, 0.0161, eyeDist ) ) * smoothstep( 0.003, 0.007, vEyeRel.z ) * smoothstep( 0.0005, -0.0025, vEyeRel.y ) * ( part == 0.0 ? 1.0 : 0.0 );
+// ~1 mm waterline: only the margin strip that touches the eyeball.
+float eyeMargin = ( 1.0 - smoothstep( 0.0147, 0.0154, eyeDist ) ) * smoothstep( 0.003, 0.007, vEyeRel.z ) * smoothstep( 0.0005, -0.0025, vEyeRel.y ) * ( part == 0.0 ? 1.0 : 0.0 );
 float caruncle = exp( -pow( ( abs( vEyeRel.x ) - 0.0135 ) / 0.0028, 2.0 ) ) * step( 0.0, -vEyeRel.x * sign( vRest.x ) );
 skinWet = max( eyeSocket * eyeFront, eyeMargin );
 skinInterior = mouthSocket * mix( 0.3, 0.6, mouthDepth ) + eyeSocket * mix( 0.85, 0.2, eyeFront ) + eyeMargin * 0.3;
@@ -435,9 +482,12 @@ skinCurv = clamp( maps3.a * 0.8 * uSssWidth + 0.1, 0.0, 0.7 );
 skinThin = maps3.b;
 
 // --- chromophores
-// Feathered vermilion mask: the colour change fades in over the border
-// instead of reading as an outlined, painted lip.
-float lips = smoothstep( 0.05, 1.0, maps.g );
+// Vermilion colour mask, feathered over the border so the colour fades into
+// the skin instead of reading as a painted outline. On old lips the colour
+// starts further inside (thinner, paler vermilion); lipsGeo is the full lip.
+float lipsGeo = smoothstep( 0.05, 1.0, maps.g );
+lipsGeo *= lipsGeo * ( 3.0 - 2.0 * lipsGeo );
+float lips = smoothstep( 0.05 + 0.3 * uAgeT, 1.0, maps.g );
 lips *= lips * ( 3.0 - 2.0 * lips );
 float mott = maps2.a - 0.5;
 float mott2 = texture2D( tSkinMaps2, vUv * 3.7 + 0.31 ).a - 0.5;      // finer blotchiness
@@ -446,31 +496,98 @@ float spotThr = 1.0 - uSpotAmount * ( 0.1 + maps3.g * 0.5 );
 float spot = smoothstep( spotThr, spotThr + 0.25, spotField );
 float mel = uMelanin * ( 1.0 + ( maps3.r - 0.5 ) * 0.9 + mott * uMottle * 0.35 );
 mel += spot * ( 0.1 + uMelanin * 0.32 );
-mel *= 1.0 + 0.15 * lips;
+// Pigmented lips on darker skin; men's lips stay closer to the skin tone.
+mel *= 1.0 + lips * ( 0.1 + 0.3 * smoothstep( 0.7, 1.6, uMelanin ) + 0.08 * ( 1.0 - uLipTone ) );
 float flush = maps.r * uRedness * ( 1.0 - 0.6 * smoothstep( 0.15, 0.6, maps2.b ) ) * ( 1.0 - 0.45 * maps3.b * ( 1.0 - lips ) );
 float hbO = uHemoglobin * ( 0.64 + flush * 0.42 + mott2 * 0.45 + mott * 0.3 );
-// Vermilion: thin epidermis over dense capillaries, partly venous (dusky),
-// darker towards the parting line and the corners.
-float lipParting = smoothstep( 0.0045, 0.0, abs( vRest.y + 0.0335 ) ) * lips;
-// Fine vertical lip lines: irregular frequency and contrast, kept faint.
-float lipStriae = 0.5 + 0.5 * sin( vRest.x * ( 2100.0 + 500.0 * mott2 ) + mott2 * 14.0 + vRest.y * 400.0 );
-hbO = mix( hbO, uHemoglobin * ( 1.15 + 0.75 * uLipStrength + uMakeup * 0.2 ) * ( 0.96 + 0.07 * lipStriae ), lips );
-// Periorbital / temple venous tint and thin skin.
-float hbD = maps2.b * uPeri * 0.5 + 0.04 + lips * ( 0.16 - 0.06 * uMakeup ) + lipParting * 0.18;
+// Regional colour (rest pose, metres): blood-rich nose tip and alae,
+// malar flush on the cheeks, red ears and chin, a sun-warmed forehead and
+// slightly dark, venous skin under the eyes. Low frequency, so faces are
+// never one even tint at medium-shot distance.
+float noseZ = exp( - ( pow( vRest.x / 0.011, 2.0 ) + pow( ( vRest.y - 0.003 ) / 0.015, 2.0 ) ) ) * smoothstep( 0.105, 0.128, vRest.z );
+float cheekZ = exp( - ( pow( ( abs( vRest.x ) - 0.043 ) / 0.017, 2.0 ) + pow( ( vRest.y - 0.004 ) / 0.017, 2.0 ) ) ) * smoothstep( 0.055, 0.085, vRest.z );
+float earZ = maps3.b * smoothstep( 0.06, 0.075, abs( vRest.x ) );
+float chinZ = exp( - ( pow( vRest.x / 0.016, 2.0 ) + pow( ( vRest.y + 0.072 ) / 0.013, 2.0 ) ) ) * smoothstep( 0.075, 0.1, vRest.z );
+float browZ = smoothstep( 0.055, 0.085, vRest.y ) * smoothstep( 0.05, 0.085, vRest.z );
+float underEye = exp( - ( pow( ( abs( vRest.x ) - 0.031 ) / 0.013, 2.0 ) + pow( ( vRest.y - 0.019 ) / 0.0065, 2.0 ) ) ) * smoothstep( 0.075, 0.095, vRest.z );
+hbO *= 1.0 + ( noseZ * 0.4 + cheekZ * 0.3 + earZ * 0.35 + chinZ * 0.2 ) * ( 0.55 + 0.9 * uRedness ) * ( 1.0 - lipsGeo );
+mel *= 1.0 + browZ * 0.07;
+// Periorbital / temple venous tint and thin skin; vermilion partly venous
+// (dusky rose rather than salmon), darker towards the parting line.
+float lipParting = smoothstep( 0.0045, 0.0, abs( vRest.y + 0.0335 ) ) * lipsGeo;
+float hbD = maps2.b * uPeri * 0.5 + 0.04 + underEye * ( 0.05 + 0.1 * uPeri )
+    + lips * ( 0.13 + 0.06 * ( 1.0 - uLipTone ) - 0.06 * uMakeup ) + lipParting * 0.16;
+// Lip lines (relief for the normal and roughness; see skinLipLineField).
+// Beyond ~0.6 mm per pixel they are sub-pixel: only their mean darkening
+// and roughness remain.
+float lipLower = vRest.y < -0.0335 ? 1.0 : 0.0;
+float lipFw = length( fwidth( vRest.xy ) );
+float lipLineVis = 1.0 - smoothstep( 0.0003, 0.0009, lipFw );
+if ( lipsGeo > 0.01 && lipLineVis > 0.0 ) {
+    const float e = 0.00002;
+    float h0 = skinLipLineField( vRest.xy, lipLower, lipsGeo, lipFw );
+    float hx = skinLipLineField( vRest.xy + vec2( e, 0.0 ), lipLower, lipsGeo, lipFw );
+    float hy = skinLipLineField( vRest.xy + vec2( 0.0, e ), lipLower, lipsGeo, lipFw );
+    float amp = 0.000026 * ( 0.75 + 0.5 * uAgeT ) * mix( 0.65, 1.0, lipLower ) * lipLineVis;
+    skinLipGrad = vec2( hx - h0, hy - h0 ) / e * amp;
+    skinLipLines = clamp( - h0, 0.0, 1.0 ) * mix( 0.65, 1.0, lipLower ) * lipLineVis;
+}
+float lipLineMean = lipsGeo * ( 1.0 - lipLineVis ) * 0.25;
+// Vermilion blood: per persona (uLipTone), so men sit closer to their skin
+// tone and women vary; paler in old age; uneven, not one flat tint.
+float lipBlood = uHemoglobin * ( 0.82 + 0.72 * uLipTone + uMakeup * 0.15 ) * ( 1.0 + mott2 * 0.3 + mott * 0.15 );
+hbO = mix( hbO, lipBlood, lips );
+hbD += ( skinLipLines + lipLineMean ) * lips * 0.08;
 // Periorbital hyperpigmentation (darker, brownish lids and under-eye).
-mel += maps2.b * uPeri * ( 0.12 + uMelanin * 0.3 );
-float car = uCarotene * ( 1.0 - 0.6 * lips );
+mel += maps2.b * uPeri * ( 0.12 + uMelanin * 0.3 ) + underEye * 0.04 * ( 1.0 + uMelanin );
+float car = uCarotene * ( 1.0 - 0.6 * lips ) * ( 1.0 + 0.25 * browZ );
 // Natural blotchiness at any age: centimetre-scale variation of blood and
 // pigment (capillary flush, faint sun marks) so skin is never a flat peach.
 float toneL = texture2D( tSkinMicro, microUv * 0.023 + 0.61 ).a - 0.5;
 float toneM = texture2D( tSkinMicro, microUv * 0.047 + 0.13 ).a - 0.5;
 hbO *= 1.0 + ( toneL * 0.7 + toneM * 0.4 ) * ( 1.0 - lips );
 mel *= 1.0 + ( toneL * 0.12 - toneM * 0.1 ) * ( 1.0 - lips );
+// Persona-seeded moles, small red blemishes (young skin) and age spots
+// (lentigines, sun-exposed areas of older skin): sparse cells over the
+// rest-pose surface, offset per persona, one cell lookup.
+{
+    const float cell = 0.009;
+    vec3 q = vRest / cell + vec3( uSpotOffset * 53.0, uSpotOffset.x * 29.0 + uSpotOffset.y * 17.0 );
+    vec3 ci = floor( q );
+    float r0 = skinHash3( ci );
+    float r1 = skinHash3( ci + 3.1 );
+    float r2 = skinHash3( ci + 7.3 );
+    float r3 = skinHash3( ci + 11.9 );
+    vec3 dv = ( q - ci - 0.25 - 0.5 * vec3( r1, r2, r3 ) ) * cell;
+    float dS = length( dv );
+    float fwS = length( fwidth( vRest ) );
+    float clean = ( 1.0 - lipsGeo ) * ( 1.0 - max( eyeSocket, mouthSocket ) ) * ( 1.0 - eyeMargin );
+    float sun = clamp( 0.25 + 0.75 * smoothstep( 0.0, 0.07, vRest.y ) + 0.6 * cheekZ + 0.5 * noseZ, 0.0, 1.0 );
+    float pMole = 0.014 * ( 0.6 + uSpotAmount );
+    float pAge = 0.12 * smoothstep( 0.35, 1.0, uAgeT ) * ( 0.5 + uSpotAmount ) * sun;
+    float pBlem = 0.03 * ( 1.0 - smoothstep( 0.1, 0.6, uAgeT ) );
+    if ( r0 < pMole ) {
+        float rm = 0.0003 + 0.0008 * r2 * r2;
+        float m = smoothstep( rm + fwS * 0.5, rm * 0.4, dS ) * clean;
+        mel += m * ( 0.8 + 0.7 * uMelanin ) * ( 0.55 + 0.45 * r3 );
+        hbD += m * 0.04;
+    } else if ( r0 < pMole + pAge ) {
+        float ang = atan( dv.y, dv.x );
+        float ra = ( 0.0014 + 0.0022 * r3 ) * ( 1.0 + 0.22 * sin( ang * 3.0 + r1 * 6.28 ) + 0.12 * sin( ang * 5.0 + r2 * 6.28 ) );
+        float m = smoothstep( ra, ra * 0.3, dS ) * clean;
+        mel += m * ( 0.18 + 0.3 * uMelanin ) * ( 0.5 + 0.5 * r2 );
+    } else if ( r0 < pMole + pAge + pBlem ) {
+        float rb = 0.0006 + 0.0008 * r3;
+        float m = smoothstep( rb + fwS * 0.5, 0.0, dS ) * clean;
+        hbO += m * uHemoglobin * ( 0.25 + 0.4 * r1 );
+    }
+}
 vec3 albedo = skinChromophores( mel, hbO, hbD, car );
-// Less dermal collagen scattering in the vermilion: darker overall.
-albedo *= ( 1.0 - 0.12 * lips ) * ( 1.0 - 0.15 * lipParting );
+// Less dermal collagen scattering in the vermilion: darker overall, and
+// in its furrows and at the parting line.
+albedo *= ( 1.0 - 0.1 * lips ) * ( 1.0 - 0.15 * lipParting ) * ( 1.0 - ( 0.2 * skinLipLines + lipLineMean * 0.3 ) * lipsGeo );
 // Vermilion border (white roll): a faint paler rim around the lips.
-albedo *= 1.0 + 0.03 * lips * ( 1.0 - lips ) * 4.0;
+albedo *= 1.0 + 0.035 * lipsGeo * ( 1.0 - lipsGeo ) * 4.0;
 // Fine pore cavities trap light; mm-scale tonal unevenness.
 albedo *= 1.0 - skinCavity * 0.1 * skinMicroFade;
 float tone = texture2D( tSkinMicro, microUv * 0.21 + 0.71 ).a - 0.5;
@@ -502,12 +619,23 @@ vec3 photoFine = photoD - photoMidV;
 photoMidV *= ( 1.0 - 0.6 * uPhotoYouth ) * ( skinPhotoMidLum < 0.0 ? 1.0 - 0.65 * uPhotoYouth : 1.0 );
 photoFine = mix( photoFine, max( photoFine, photoFine * 0.7 ), uPhotoYouth ) * ( 1.0 + 0.2 * uPhotoYouth );
 photoD = photoFine + photoMidV;
-float photoAmt = photoOn * ( 1.0 - 0.85 * smoothstep( 0.04, 0.4, maps2.r ) ) * ( 1.0 - 0.3 * lips )
-    * ( 1.0 - smoothstep( -0.095, -0.14, vRest.y ) );
+// Hue of the detail: skin structure varies in melanin and blood (browner or
+// redder than its surroundings), never cooler. The sources' cool residue
+// (hair, make-up, JPEG chroma) showed as teal specks on brows and lids.
+{
+    float pl = dot( photoD, lumWp );
+    vec3 pc = photoD - pl;
+    photoD = pl + pc * ( pc.r > 0.0 ? 0.55 : 0.12 );
+}
+// Where the transfer magnified its source into streaks (lids, brows, nose
+// sides, ears) the detail fades instead of smearing; pores stay procedural.
+float photoSmear = texture2D( tPhotoSmear, vUv ).r;
+float photoAmt = photoOn * ( 1.0 - 0.85 * smoothstep( 0.04, 0.4, maps2.r ) ) * ( 1.0 - 0.6 * lipsGeo )
+    * ( 1.0 - smoothstep( -0.095, -0.14, vRest.y ) ) * ( 1.0 - 0.8 * photoSmear );
 albedo *= exp( photoD * photoAmt );
 float skinPhotoLum = dot( photoD, vec3( 0.3, 0.55, 0.15 ) ) * photoAmt;
 // Unsuppressed mid band drives oil/dryness patches in the roughness.
-skinPhotoMidLum *= photoOn;
+skinPhotoMidLum *= photoOn * ( 1.0 - 0.8 * photoSmear );
 // Optional subtle lip colour (makeup) on top of the natural vermilion.
 albedo = mix( albedo, uLipColor, lips * uMakeup * 0.18 );
 
@@ -525,6 +653,14 @@ vec3 stubble = mix( uHairColor, vec3( 0.1, 0.11, 0.13 ), 0.4 );
 // Shaved area: bluish-grey cast from hair under the skin, then visible dots.
 albedo = mix( albedo, albedo * vec3( 0.8, 0.82, 0.88 ), beard * 0.6 );
 albedo = mix( albedo, stubble, beard * dots * 0.5 );
+// Clean-shaven men: the shaved zone keeps a bluish-grey cast from the dark
+// hair under the skin (weak for grey or fair hair).
+{
+    float hairDark = 1.0 - smoothstep( 0.04, 0.3, dot( uHairColor, vec3( 0.3, 0.55, 0.15 ) ) );
+    float shave = smoothstep( uBeardThreshold - 0.25, uBeardThreshold + 0.35, beardField ) * ( 1.0 - uFemale )
+        * ( 1.0 - lipsGeo ) * clamp( 1.6 - uBeardDensity * 1.6, 0.0, 1.0 );
+    albedo = mix( albedo, albedo * vec3( 0.84, 0.87, 0.94 ), shave * hairDark * 0.4 );
+}
 
 // Scalp hair base colour under strand hair (hides gaps between strands).
 float scalpField = maps2.r;
@@ -544,7 +680,9 @@ if ( mouthSocket > 0.5 ) albedo *= 1.0 + mouthDepth * ( texture2D( tSkinMicro, v
     // Palpebral conjunctiva / caruncle: pink-red, blood-rich, little melanin.
     vec3 conj = mix( vec3( 0.52, 0.27, 0.25 ), vec3( 0.6, 0.3, 0.28 ), caruncle ) * mix( vec3( 1.0 ), albedo / max( dot( albedo, vec3( 0.3, 0.55, 0.15 ) ), 0.05 ) * 0.35, 0.3 );
     albedo = mix( albedo, conj, eyeSocket );
-    albedo = mix( albedo, albedo * vec3( 1.02, 0.8, 0.8 ) + vec3( 0.03, 0.0, 0.0 ), eyeMargin * 0.75 );
+    // Waterline: moist, slightly pinker than the lid, never a saturated
+    // salmon band (that reads as make-up, or as an everted lid when old).
+    albedo = mix( albedo, albedo * vec3( 1.0, 0.89, 0.88 ) + vec3( 0.01, 0.0, 0.0 ), eyeMargin * ( 0.5 + 0.15 * uAgeT ) );
 }
 
 skinAlbedo = albedo;
@@ -554,6 +692,7 @@ diffuseColor.rgb = albedo;
 skinDebugColor = uSkinDebug > 6.5 ? vec3( footprint / 32.0 ) : uSkinDebug > 5.5 ? vec3( maps2.g, maps.r, lips ) : uSkinDebug < 1.5 ? albedo : uSkinDebug < 2.5 ? vec3( maps.g, maps.r, maps.b ) : uSkinDebug < 3.5 ? vec3( texture2D( tSkinNormal, vUv ).b ) : vec3( maps3.a, maps3.b, maps3.g );
 float skinOil = maps2.g;
 float skinLips = lips;
+float skinLipsGeo = lipsGeo;
 float skinBeard = beard;
 float skinScalp = scalp;
 float skinPeri = maps2.b;
@@ -569,7 +708,8 @@ skinSpecAmt = ( 0.35 + 0.95 * uPhotoYouth ) * ( 1.0 - 0.8 * lips ) * ( 1.0 - 0.6
     float youthN = clamp( uPhotoYouth / 0.7, 0.0, 1.0 );
     float tz = smoothstep( 0.15, 0.7, maps2.g );
     skinSpecScale = mix( mix( 0.84, 0.7, youthN ), mix( 1.0, 1.08, youthN ), tz );
-    skinSpecScale = mix( skinSpecScale, 1.0, max( lips, skinInterior ) );
+    skinSpecScale = mix( skinSpecScale, 0.88, lipsGeo );
+    skinSpecScale = mix( skinSpecScale, 1.0, skinInterior );
     // Neck edge: the value the chest-skin material uses.
     skinSpecScale = mix( skinSpecScale, mix( 0.84, 0.7, youthN ), skinNeckEdge );
 }
@@ -580,7 +720,9 @@ float roughnessFactor = roughness;
 // Oily T-zone glossier; cheeks, jaw and temples clearly matte (a broad,
 // dim lobe), so the two read differently under the key.
 roughnessFactor = mix( roughnessFactor + 0.12, roughnessFactor * 0.88, skinOil );
-roughnessFactor = mix( roughnessFactor, mix( 0.4, 0.3, uMakeup ), skinLips * 0.85 );
+// Lips: moist but not glassy; their furrows are rougher, so the highlight
+// breaks up along the lines instead of forming one plastic band.
+roughnessFactor = mix( roughnessFactor, mix( 0.42, 0.32, uMakeup ) + 0.16 * skinLipLines + 0.05 * lipLineMean, skinLipsGeo * 0.85 );
 roughnessFactor = mix( roughnessFactor, 0.62, max( skinBeard * 0.5, skinScalp * 0.7 ) );
 roughnessFactor = mix( roughnessFactor, 0.28, max( mouthSocket, eyeSocket ) );
 // Pores: cavities rougher; mip-filtered micro relief adds roughness.
@@ -659,6 +801,14 @@ skinSpecNormal = normal;
     // Scattering normals: red sees only the macro shape, green half the folds.
     skinSmoothNormal = normalize( tbn * vec3( nMacro * 0.5 - wrinkleGrad * 0.2, 1.0 ) );
     skinMidNormal = normalize( tbn * vec3( detail * 0.8 + nMicro * microAmt * 0.25, 1.0 ) );
+    // Lip lines (rest-space relief slope -> view-space surface gradient).
+    if ( dot( skinLipGrad, skinLipGrad ) > 0.0 ) {
+        vec3 gV = vRestAxX * skinLipGrad.x + vRestAxY * skinLipGrad.y;
+        gV -= N * dot( gV, N );
+        normal = normalize( normal - gV );
+        skinSpecNormal = normalize( skinSpecNormal - gV * 1.15 );
+        skinMidNormal = normalize( skinMidNormal - gV * 0.5 );
+    }
     skinAo = mix( macro.b, 1.0, max( skinNeckEdge, skinCorner * 0.55 ) );
     // The socket's occlusion is the cavity model (its baked AO is zero).
     skinAo = mix( skinAo, 1.0, skinMouthSocket );
@@ -730,7 +880,7 @@ export function createSkinMaterial(textures, deformUniforms) {
         uniforms,
         vertexPars: SKIN_VERTEX_PARS,
         vertexPost: SKIN_VERTEX_POST,
-        fragmentPars: SKIN_FRAGMENT_PARS + MOUTH_FWD_VARYING + 'varying vec3 vEyeRel;\n',
+        fragmentPars: SKIN_FRAGMENT_PARS + MOUTH_FWD_VARYING + SKIN_HEAD_PARS,
         fragmentReplace: [
             ['#include <lights_physical_pars_fragment>', SKIN_DIRECT],
             ['#include <map_fragment>', SKIN_ALBEDO],
@@ -938,6 +1088,13 @@ export function applySkinPersona(s, persona) {
     const lipVar = sk.spotOffset ? sk.spotOffset[1] : 0.5;
     // Kept low: saturated, evenly coloured lips read as painted on.
     s.uLipStrength.value = persona.female ? 0.12 + lipVar * 0.3 : lipVar * 0.06;
+    // Vermilion colour strength: women vary widely, men stay close to their
+    // skin tone; lips pale with age. A second hash keeps it independent of
+    // the spot layout.
+    const lipVar2 = (lipVar * 7.31 + (sk.spotOffset ? sk.spotOffset[0] : 0.3) * 3.7) % 1;
+    s.uLipTone.value = Math.max(0.05, (persona.female ? 0.55 + 0.4 * lipVar2 : 0.18 + 0.3 * lipVar2) - 0.3 * persona.ageT);
+    s.uAgeT.value = persona.ageT;
+    s.uFemale.value = persona.female ? 1 : 0;
     // Women: finer skin texture and lines at the same age (thicker
     // subcutaneous fat, skincare); men keep the full age term.
     s.uAge.value = Math.min(1, 0.1 + persona.ageT * (persona.female ? 0.6 : 0.95));

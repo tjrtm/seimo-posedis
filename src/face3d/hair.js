@@ -155,6 +155,11 @@ function createStrandUniforms() {
         uGreyBlend: { value: 0 },
         uSpecMax: { value: 0.12 },
         uOpacityScale: { value: 1 },
+        // Highlight break-up: per-strand tangent wobble and roughness spread,
+        // per-lock highlight shift (0 = coherent band).
+        uSpecWobble: { value: 0 },
+        uSpecLockShift: { value: 0 },
+        uTipFade: { value: 0.8 },
         uMorphTex: { value: null }
     };
 }
@@ -254,6 +259,9 @@ uniform float uSkinOcclude;
 uniform float uSpecMax;
 uniform float uGreyBlend;
 uniform float uOpacityScale;
+uniform float uSpecWobble;
+uniform float uSpecLockShift;
+uniform float uTipFade;
 varying vec3 vHairT;
 varying vec4 vHairData;
 varying vec4 vHairData2;
@@ -291,9 +299,23 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     // noise and a narrow lobe alias into stripes, so the lobe widens (and
     // dims) into one soft band and the jitter fades.
     float jitter = ( fract( rnd * 37.1 ) - 0.5 ) * ( 1.0 - 0.75 * far );
-    float specPow = uSpecPower * mix( 1.0, 0.3, far );
-    vec3 T1 = normalize( T + N * ( uSpecShift + jitter * 0.1 ) );
-    vec3 T2 = normalize( T - N * ( uSpecShift * 1.7 + jitter * 0.14 ) );
+    // Real combed hair never shows one clean highlight band: strands twist
+    // and cross slightly (tangent wobble along the strand), their cuticles
+    // differ (roughness spread) and each lock sits at its own angle (lock
+    // shift), so the sheen breaks into soft, irregular patches.
+    float wob = 0.0;
+    if ( uSpecWobble > 0.0 ) {
+        float t = vHairData.y;
+        wob = sin( t * ( 7.0 + 11.0 * fract( rnd * 7.31 ) ) + rnd * 43.0 ) * 0.6 + ( fract( rnd * 91.7 ) - 0.5 );
+        vec3 Bn = cross( T, N );
+        float bl = length( Bn );
+        if ( bl > 1e-3 ) T = normalize( T + Bn / bl * wob * uSpecWobble * ( 1.0 - 0.5 * far ) );
+    }
+    float lockShift = ( vHairData2.w - 0.5 ) * uSpecLockShift;
+    float rough = mix( 1.0, 0.45 + 1.1 * fract( rnd * 23.9 ), min( 1.0, uSpecWobble * 4.0 ) );
+    float specPow = uSpecPower * rough * mix( 1.0, 0.3, far );
+    vec3 T1 = normalize( T + N * ( uSpecShift + jitter * 0.1 + lockShift + wob * uSpecWobble * 0.3 ) );
+    vec3 T2 = normalize( T - N * ( uSpecShift * 1.7 + jitter * 0.14 - lockShift * 0.6 ) );
     float th1 = dot( T1, H );
     float th2 = dot( T2, H );
     float spec1 = pow( sqrt( max( 0.0, 1.0 - th1 * th1 ) ), specPow );
@@ -350,7 +372,7 @@ const HAIR_ALBEDO = /* glsl */`
     diffuseColor.rgb = c;
     float across = abs( vHairData.x );
     float edge = 1.0 - smoothstep( 0.55, 1.0, across ) * step( 0.99, vHairCov );
-    float tip = 1.0 - smoothstep( 0.8, 1.0, t );
+    float tip = 1.0 - smoothstep( uTipFade, 1.0, t );
     float op = vHairData2.z;
     // Coverage model. The ribbon is never thinner than uMinPixel pixels;
     // vHairCov = true width / ribbon width. Alpha = vHairCov is exactly
@@ -920,6 +942,8 @@ const LOD_COMPENSATION = {
     medium: { width: 1.28, cov: 0.75, opacity: 1.05, cap: 1.04 },
     low: { width: 1.7, cov: 0.55, opacity: 1.1, cap: 1.1 }
 };
+// Strand subset that casts the key light's (wide, soft) shadow.
+const SHADOW_TIER = 'low';
 
 // ============================================================ strand buffer
 
@@ -1199,7 +1223,10 @@ function makeScalpDensity(persona) {
     const earCut = !LONG_STYLES.has(style);
     // (Gathered hair shows its whole hairline: a denser band of baby hairs.)
     const gathered = GATHER_STYLES.has(style);
-    const babyBand = gathered ? 0.2 : 0.09;
+    // (A real hairline is a soft gradient of short, fine hairs in front of
+    // the dense mass, not a line where the mass starts.)
+    const babyBand = gathered ? 0.2 : LONG_STYLES.has(style) || style === 'pixie' ? 0.16 : 0.11;
+    const longFall = LONG_STYLES.has(style);
     const field = earCut ? scalpFieldEar : scalpField;
     return (x, y, z) => {
         const f0 = field(x, y, z);
@@ -1226,8 +1253,10 @@ function makeScalpDensity(persona) {
         if (d <= 0) return 0;
         // Fine-scale patchiness so edges break up instead of forming a line.
         d *= 1 - (1 - d) * 0.6 * (0.5 + 0.5 * noise3(x * 4.1 + seed, y * 4.1, z * 4.1));
-        // Temples: thinner, slightly see-through growth.
-        d *= 1 - 0.4 * Math.exp(-Math.pow((at - 0.92) / 0.3, 2)) * smoothstep(10.5, 6.0, y) * (1 - 0.35 * d);
+        // Temples: thinner, slightly see-through growth. (Hanging styles fall
+        // over the temples: thinning there opened bare patches beside the
+        // fringe or the face-framing locks.)
+        d *= 1 - (longFall ? 0.15 : 0.4) * Math.exp(-Math.pow((at - 0.92) / 0.3, 2)) * smoothstep(10.5, 6.0, y) * (1 - 0.35 * d);
         // Crown (vertex) thinning around the whorl.
         if (crown > 0) {
             const cr = len3(x - ps * whorl[0], (y - 12.4) * 0.85, z + 3.4 - whorl[1]);
@@ -1304,7 +1333,9 @@ function combDirection(rec, persona, g, n, out) {
             const temple = smoothstep(1.5, 5.0, g[2]) * smoothstep(9.0, 6.0, g[1]) * smoothstep(3.5, 5.5, Math.abs(g[0]));
             // (Hanging styles keep more hair forward at the temples, framing the
             // face like a real fall of hair, instead of sweeping it all back.)
-            const sweep = rec.end !== undefined ? 0.7 : 1.6;
+            // (With a fringe the temple hair falls straight down over the
+            // temples; swept back it left bare patches beside the fringe.)
+            const sweep = rec.end !== undefined ? (hair.fringe ? 0.15 : 0.7) : 1.6;
             dz -= temple * sweep;
             dy += temple * 0.5 * sweep / 1.6;
             if (hair.fringe && frontW > 0.4 && g[1] > 8.0) {
@@ -1391,6 +1422,7 @@ function styleLength(rec, persona, g, p) {
 // Scratch arrays for growth (no allocation in the loops).
 const _pts = new Float32Array(64 * 3);
 const _pts2 = new Float32Array(64 * 3);
+const _pts3 = new Float32Array(64 * 3);
 const _comb = new Float64Array(3);
 const _v3 = new THREE.Vector3();
 
@@ -1413,7 +1445,8 @@ function rotateInPlane(v, n, angle) {
  */
 function refineStrand(p, count, maxCount = 40) {
     if (count < 4) return count;
-    maxCount = Math.min(maxCount, count + 6);
+    // (Budget: at most four inserted points per strand.)
+    maxCount = Math.min(maxCount, count + 4);
     // Relaxation (root and first point fixed: they follow the scalp).
     for (let it = 0; it < 2; it++) {
         for (let i = 2; i < count - 1; i++) {
@@ -1435,7 +1468,7 @@ function refineStrand(p, count, maxCount = 40) {
         for (let i = 0; i < n - 1; i++) {
             const o = i * 3;
             _pts2[m * 3] = p[o]; _pts2[m * 3 + 1] = p[o + 1]; _pts2[m * 3 + 2] = p[o + 2]; m++;
-            const sharp = Math.max(bendAt(p, n, i), bendAt(p, n, i + 1)) > 0.045;
+            const sharp = Math.max(bendAt(p, n, i), bendAt(p, n, i + 1)) > 0.055;
             if (sharp && n + inserted < maxCount) {
                 const i0 = Math.max(0, i - 1) * 3, i3 = Math.min(n - 1, i + 2) * 3;
                 for (let c = 0; c < 3; c++) {
@@ -1707,6 +1740,11 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
     const frizz = (hair.frizz || 0.3) * (isLong ? 1 : 0.5);
     const wave = (hair.wave || 0) * (isLong ? 1.2 : 0.5) + (hair.curl || 0) * 0.35 + (isLong ? 0.55 : isGather ? 0.6 : 0);
     const flyFrac = (isLong ? 0.004 : isGather ? 0.009 : 0.003) * (0.5 + (hair.flyaway || 0.5));
+    // Stray (frizz) hairs per root, raised along the part line and crown.
+    const strayK = (isLong ? 0.014 : isGather ? 0.018 : isPixie ? 0.012 : 0.005) * (0.6 + 0.8 * (hair.flyaway || 0.5));
+    const hasPartLine = ['side', 'part'].includes(hair.pattern) && !isGather;
+    const partLineX = (hair.partSide || 1) * (hair.pattern === 'part' ? hair.partOffset || 0 : hair.partOffset || 3);
+    const whorlXZ = hair.whorl || [1, 0];
 
     const partSide = hair.partSide || 1;
     const opts = {
@@ -1788,9 +1826,8 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
     const guideStride = isShort ? 1 : isLong ? 45 : 30;
     const guides = new GuideIndex(isLong ? 0.024 : 0.015);
     const guideCount = Math.floor(roots.count / guideStride);
-    if (!isShort) {
-        for (let gi = 0; gi < guideCount; gi++) {
-            const k = Math.floor(rng() * roots.count);
+    const makeGuide = k => {
+        {
             configure(k, 0.35 + 0.65 * rng());
             // Per lock: tucked behind the ear or falling just in front of it
             // (the parting side tucks more), an own length (uneven ends, no
@@ -1822,8 +1859,20 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
                 x: a.p[0], y: a.p[1], z: a.p[2], pts, count, len: opts.length, lock: rng(), clump: 0.6 + 0.8 * rng(),
                 // (Bob: wider spread of lock lengths, so the ends are layered
                 // rather than one straight cut line.)
-                tuck, lenK: style === 'bob' ? 0.72 + 0.4 * rng() : 0.8 + 0.32 * rng(), depth: rng(), lift: gLift, sway: rng() * 2 - 1
+                tuck, lenK: style === 'bob' ? 0.72 + 0.4 * rng() : 0.8 + 0.32 * rng(), depth: rng(), lift: gLift, sway: rng() * 2 - 1,
+                fringe: fringeG
             });
+        }
+    };
+    if (!isShort) {
+        for (let gi = 0; gi < guideCount; gi++) makeGuide(Math.floor(rng() * roots.count));
+        // Fringe: many small wisps (a guide per ~10 roots) instead of a few
+        // thick pieces, so it reads as fine overlapping hair over the brow.
+        if (hair.fringe) {
+            for (let k = 0; k < roots.count; k++) {
+                anchorAt(ctx, roots, k, a);
+                if (isFringeRoot(a.g) && rng() < 0.1) makeGuide(k);
+            }
         }
     }
 
@@ -1851,13 +1900,22 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
         // Fringe: each hair a little shorter or longer, so the pieces thin
         // out towards their tips.
         const fringeRoot = isFringeRoot(a.g);
-        if (fringeRoot) opts.length *= 0.78 + 0.3 * rng();
+        if (fringeRoot) {
+            opts.length *= 0.74 + 0.36 * rng();
+            // Fine hairs, about half of them blended (soft wisps over the
+            // forehead instead of opaque cords).
+            w *= 0.8;
+            if (rng() < 0.5) opacity = Math.min(opacity, 0.88 + 0.08 * rng());
+        }
+        // Hairline vellus hairs grow at their own angles (no parallel
+        // combed stripes along the hairline).
+        if (vellus > 0.3 && !isGather) rotateInPlane(_comb, a.n, (rng() - 0.5) * 1.6 * vellus);
         // Pieces: hairs further from their lock's centre end shorter, so
         // fringe pieces, pixie tufts and bob ends taper to points (gaps
         // between them) instead of a blunt edge.
         if (guide && (fringeRoot || isPixie || style === 'bob')) {
-            const rr = len3(a.p[0] - guide.x, a.p[1] - guide.y, a.p[2] - guide.z) / (isLong ? 0.012 : 0.008);
-            opts.length *= 1 - (fringeRoot ? 0.3 : 0.2) * smoothstep(0.25, 1.0, rr);
+            const rr = len3(a.p[0] - guide.x, a.p[1] - guide.y, a.p[2] - guide.z) / (fringeRoot ? 0.006 : isLong ? 0.012 : 0.008);
+            opts.length *= 1 - (fringeRoot ? 0.22 : 0.2) * smoothstep(0.25, 1.0, rr);
         }
         // Updo / ponytail: a few loose tendrils at the temples and nape.
         let loose = false;
@@ -1914,12 +1972,19 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
             // pulls into combed bands, the tension lines towards the knot.)
             const clK = isLong ? (style === 'bob' ? 1 : 1.12) : isGather ? 1.15 : isPixie ? 0.9 : 0.55;
             let cl = Math.min(0.92, clump * guide.clump * (0.75 + 0.5 * rng())) * smoothstep(0.8, 3.0, opts.length / CM) * clK;
-            if (fringeRoot) cl = Math.max(cl, 0.8 + 0.14 * rng());    // fringe separates into pieces (forehead between)
-            const clPow = fringeRoot ? 0.5 : isGather ? 0.45 : isLong ? (style === 'bob' ? 0.7 : 0.6) : 0.8;
-            // Frizz: smooth random deviation growing along the strand.
-            const fAmp = frizz * 0.0016 * (isLong ? 1.1 : 1) * rng();
+            // Fringe: loose wisps that gather only towards their tips (fine
+            // overlapping hair, the forehead showing through between them),
+            // not a few tight cords.
+            if (fringeRoot) cl = 0.3 + 0.35 * rng();
+            const clPow = fringeRoot ? 1.3 : isGather ? 0.45 : isLong ? (style === 'bob' ? 0.7 : 0.6) : 0.8;
+            // Frizz: smooth random deviation growing along the strand; the
+            // outer layer frizzes more, so the silhouette breaks up.
+            const outer = isLong || isGather ? smoothstep(0.55, 1.0, layer) : 0;
+            const fAmp = frizz * 0.0016 * (isLong ? 1.1 : 1) * rng() * (1 + 1.6 * outer) + (fringeRoot ? 0.0012 * rng() : 0);
             const f1 = rng() * 6.28, f2 = rng() * 6.28;
             const fx = rng() - 0.5, fy = rng() - 0.5, fz = rng() - 0.5;
+            // Fringe wisps drift sideways a little towards their tips and cross.
+            const drift = fringeRoot ? (rng() - 0.5) * 0.007 : 0;
             const band0 = opts.minH;
             const gLift = guide.lift || 0;
             // Gathered hair: a little volume at the crown before it is pulled
@@ -1942,6 +2007,7 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
                 _pts[o] = guide.pts[o] + ox * kc + fx * fr + fy * fr2;
                 _pts[o + 1] = guide.pts[o + 1] + oy * kc + fy * fr + fz * fr2;
                 _pts[o + 2] = guide.pts[o + 2] + oz * kc + fz * fr + fx * fr2;
+                if (drift) _pts[o] += drift * Math.pow(t, 1.5);
                 if (depthOff) {
                     const rx = _pts[o] - cxs, rz = _pts[o + 2] - czs, rl = len2(rx, rz) || 1;
                     // (Plus a per-lock sway in and out of the mass along the
@@ -1993,13 +2059,44 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
         let occ = 1;
         if ((isLong || isGather || isPixie) && guide && !baby) {
             const rr = len3(a.p[0] - guide.x, a.p[1] - guide.y, a.p[2] - guide.z) / 0.0055;
-            const edgeK = style === 'long' || style === 'shoulder' ? 0.3 : isGather ? 0.32 : 0.22;
-            occ = (1 - edgeK * smoothstep(0.35, 1.0, rr)) * (1 - 0.12 * (1 - layer)) * (1 - (isLong ? 0.2 : 0.12) * (1 - guide.depth));
+            // (Kept small: a strong lock-edge term draws dark outlines round
+            // every lock and fringe piece.)
+            const edgeK = fringeRoot ? 0.03 : style === 'long' || style === 'shoulder' ? 0.1 : isGather ? 0.12 : 0.08;
+            occ = (1 - edgeK * smoothstep(0.35, 1.0, rr)) * (1 - 0.1 * (1 - layer)) * (1 - (isLong ? 0.12 : 0.08) * (1 - guide.depth));
         }
         // Smooth curves: relax collision kinks, subdivide sharp bends.
         if (count > 3 && (isLong || isGather || opts.length > 0.05)) count = refineStrand(_pts, count);
         const target = opacity < 0.97 && fine.nv / 2 + count <= fine.maxPoints ? fine : buffer;
         target.add(_pts, count, a.n, rnd, w, white, opacity, null, guide ? guide.lock : rng(), occ);
+        // Stray hairs: a copy of the strand that leaves the combed surface
+        // towards its end (frizz along the part line and crown, and at the
+        // silhouette), thin and blended in front of the mass.
+        if (!fly && !baby && count > 3 && vellus < 0.5) {
+            let sp = strayK * (0.35 + 1.3 * layer * layer);
+            if (hasPartLine && Math.abs(a.g[0] - partLineX) < 1.2 && a.g[1] > 8.0 && a.g[2] > -3.0) sp *= 3.5;
+            if (len3(a.g[0] - partSide * whorlXZ[0], (a.g[1] - 12.4) * 0.85, a.g[2] + 3.4 - whorlXZ[1]) < 3.2) sp *= 2.5;
+            if (rng() < sp && fine.nv / 2 + count <= fine.maxPoints) {
+                const n = Math.max(3, Math.round(count * (0.55 + 0.45 * rng())));
+                const amp = (isLong ? 0.004 + 0.01 * rng() : isGather ? 0.003 + 0.006 * rng() : (0.0015 + 0.004 * rng()) * Math.min(1, opts.length / (3 * CM)));
+                const lx = rng() - 0.5, ly = rng() - 0.5, lz = rng() - 0.5, ph = rng() * 6.28;
+                const t0 = 0.15 + 0.35 * rng();
+                const cxs = ctx.skull.centre.x, cys = ctx.skull.centre.y, czs = ctx.skull.centre.z;
+                for (let i = 0; i < n; i++) {
+                    const o = i * 3;
+                    const t = i / (n - 1);
+                    const e = amp * Math.pow(smoothstep(t0, 1.0, t), 1.4);
+                    let rx = _pts[o] - cxs, ry = _pts[o + 1] - cys, rz = _pts[o + 2] - czs;
+                    const rl = len3(rx, ry, rz) || 1;
+                    rx /= rl; ry /= rl; rz /= rl;
+                    const wv = Math.sin(ph + t * 7.0) * 0.35;
+                    _pts3[o] = _pts[o] + (rx * 0.8 + lx + wv) * e;
+                    _pts3[o + 1] = _pts[o + 1] + (ry * 0.8 + ly) * e;
+                    _pts3[o + 2] = _pts[o + 2] + (rz * 0.8 + lz - wv * 0.5) * e;
+                    if (i > 0) skinCollide(ctx, _pts3, o, opts.minH, Infinity);
+                }
+                fine.add(_pts3, n, a.n, rng(), w * 0.6, white, 0.55 + 0.3 * rng(), null, rng(), 1);
+            }
+        }
     }
 
     // ---- bun / ponytail mass
@@ -2085,7 +2182,11 @@ function buildHairCap(ctx, persona, morph) {
         // down the sides, so the fade is carried by both, not by a
         // painted patch above thin hair.)
         const expo = style === 'buzz' ? 2.0 : shortCrop ? 1.25 + 0.35 * front : 1.5;
-        return Math.pow(smoothstep(0.1 + 0.08 * front, 0.97, d), expo) * capScale;
+        // (Hanging styles: the undercoat starts behind the band of fine
+        // hairline hairs, so the front edge is a gradient of single hairs over
+        // skin, not a dark painted band.)
+        const start = shortCrop || gathered ? 0.1 + 0.08 * front : 0.1 + 0.16 * front;
+        return Math.pow(smoothstep(start, 0.97, d), expo) * capScale;
     };
     const cover = new Float32Array(skinEnd);
     // near: raw scalp field (either hairline), to skip face triangles fast.
@@ -2237,7 +2338,9 @@ function polylineDistance(px, py, pz, line) {
 
 /** Brow band half-width (cm) along the brow, t = 0 medial .. 1 lateral. */
 function browHalf(t, thick, male = false) {
-    return (0.5 - 0.26 * t * t) * (0.75 + 0.45 * thick) * (male ? 1.18 : 1);
+    // (Women's brows were drawn as thin lines, men's as wide bars: both
+    // moved towards the middle.)
+    return (0.5 - 0.26 * t * t) * (0.75 + 0.45 * thick) * (male ? 1.1 : 1.07);
 }
 
 function buildBrows(ctx, persona, morph, quality) {
@@ -2276,14 +2379,15 @@ function buildBrows(ctx, persona, morph, quality) {
         return core * tail * medial * grad;
     };
     // (Grey brows: fewer, coarser hairs, so individual hairs read.)
-    const target = Math.round((330 + 260 * thick) * (persona.female ? 2.3 : 3.0) * quality * brows.density * (1 - 0.3 * (persona.hair.grey || 0)));
+    // (Grey brows keep their hair count: thinning them read as a dotted line.)
+    const target = Math.round((330 + 260 * thick) * (persona.female ? 2.7 : 2.6) * quality * brows.density * (1 - 0.1 * (persona.hair.grey || 0)));
     const roots = scatterRoots(ctx, rng, density, density, target);
     if (!roots.count) return null;
     const buffer = new StrandBuffer(roots.count * 6 + 600, morph, 'brow');
     const a = makeAnchor();
     const anchors = { s: [0, 0, 0, 0], w: [0, 0, 0, 0] };
     const unrulyFrac = (brows.unruly || 0) * 0.04;
-    const greyP = (persona.hair.grey || 0) * 0.38;
+    const greyP = (persona.hair.grey || 0) * 0.5;
     for (let k = 0; k < roots.count; k++) {
         anchorAt(ctx, roots, k, a);
         const side = a.g[0] < 0 ? -1 : 1;
@@ -2295,11 +2399,12 @@ function buildBrows(ctx, persona, morph, quality) {
         // Flow: medial head points up (slightly out); the body sweeps
         // laterally with hairs converging on the centre line (lower ones
         // angled up, upper ones down); the tail points out and down.
-        const head = 1 - smoothstep(0.06, 0.3, t);
+        const head = 1 - smoothstep(0.08, 0.32, t);
         let dx = side * (0.25 + 0.75 * (1 - head));
         // (Men: weaker convergence, so the brow stays full rather than
         // combing into a thin line.)
-        const conv = male ? 0.5 : 0.7;
+        // (Weak convergence: strong convergence combs the brow into a line.)
+        const conv = male ? 0.4 : 0.38;
         let dy = head * 1.0 + (1 - head) * (below ? (0.35 * off + 0.08) * conv : (-0.3 * off - 0.05) * conv);
         if (t > 0.65) dy -= (t - 0.65) * 1.1;
         let dz = 0.1;
@@ -2320,7 +2425,8 @@ function buildBrows(ctx, persona, morph, quality) {
         const seg = len / segs;
         let x = a.p[0] + n[0] * 0.0001, y = a.p[1] + n[1] * 0.0001, z = a.p[2] + n[2] * 0.0001;
         _pts[0] = x; _pts[1] = y; _pts[2] = z;
-        const lift0 = 0.15 + (brows.bushy || 0) * 0.15 + (unruly ? 0.3 : 0);
+        // Layered hairs: each lifts off the skin by its own amount.
+        const lift0 = 0.12 + (brows.bushy || 0) * 0.15 + 0.14 * rng() + (unruly ? 0.3 : 0);
         // Hairs curve along the brow towards the lateral end.
         const bend = (rng() - 0.3) * 0.5;
         for (let i = 1; i <= segs; i++) {
@@ -2370,8 +2476,20 @@ function buildLashes(ctx, persona, morph, quality) {
             if (vs.length < 3) continue;
             const count = Math.round((upper ? 120 : 55) * lp.density * quality);
             const tips = lid.tips;
+            // Irregular spacing: lashes grow in uneven rows with small gaps
+            // and pairs, and their tips gather into little clumps of 2-4.
+            const us = new Float32Array(count);
+            for (let k = 0; k < count; k++) us[k] = (k + 0.5 + (rng() - 0.5) * 1.6) / count;
+            us.sort();
+            let clumpLeft = 0, clumpU = 0, clumpK = 0;
             for (let k = 0; k < count; k++) {
-                const u = (k + 0.5 + (rng() - 0.5) * 0.8) / count;
+                const u = Math.min(0.995, Math.max(0.005, us[k]));
+                if (clumpLeft <= 0) {
+                    clumpLeft = 2 + Math.floor(rng() * 3);
+                    clumpU = Math.min(0.99, u + (clumpLeft - 1) * 0.5 / count);
+                    clumpK = (upper ? 0.35 : 0.2) + 0.35 * rng();
+                }
+                clumpLeft--;
                 const fi = Math.min(vs.length - 1.001, Math.max(0, u * (vs.length - 1)));
                 const i0 = Math.floor(fi), f = fi - i0;
                 const va = vs[i0], vb = vs[i0 + 1];
@@ -2385,18 +2503,23 @@ function buildLashes(ctx, persona, morph, quality) {
                 const lateral = u;
                 const profile = Math.sin(Math.PI * Math.min(1, 0.12 + u * 0.95));
                 // Irregular lengths: mixed generations of lashes, some short.
-                let len = (upper ? (0.55 + 0.45 * profile) * 0.86 : (0.35 + 0.35 * profile) * 0.55) * (0.68 + 0.45 * rng()) * lp.length * CM;
-                if (rng() < (upper ? 0.18 : 0.3)) len *= 0.45 + 0.2 * rng();
+                let len = (upper ? (0.55 + 0.45 * profile) * 0.86 : (0.35 + 0.35 * profile) * 0.5) * (0.6 + 0.6 * rng()) * lp.length * CM;
+                if (rng() < (upper ? 0.22 : 0.3)) len *= 0.4 + 0.25 * rng();
                 const segs = upper ? 6 : 4;
                 const seg = len / segs;
-                let dx = rx * 0.55 + sideX * lateral * 0.25 + (rng() - 0.5) * 0.22, dy = (upper ? 0.05 + ry * 0.5 : -0.25 + ry * 0.5) + (rng() - 0.5) * 0.12, dz = 0.9 + rz * 0.3;
+                let dx = rx * 0.55 + sideX * lateral * 0.3 + (rng() - 0.5) * 0.3, dy = (upper ? 0.05 + ry * 0.5 : -0.25 + ry * 0.5) + (rng() - 0.5) * 0.16, dz = 0.9 + rz * 0.3;
                 let l = len3(dx, dy, dz);
                 dx /= l; dy /= l; dz /= l;
-                const curl = (upper ? 0.16 : -0.07) * (0.8 + 0.4 * rng());
+                // Clump target: the direction of the clump's centre lash.
+                const cdx = (clumpU - u) * 5.0 * sideX;
+                // Upper lashes sweep up in a real curl (not straight spikes).
+                const curl = (upper ? 0.27 : -0.1) * (0.7 + 0.6 * rng());
                 let x = px, y = py, z = pz;
                 _pts[0] = x; _pts[1] = y; _pts[2] = z;
                 for (let i = 1; i <= segs; i++) {
-                    dy += curl * (i / segs + 0.4);
+                    const ti = i / segs;
+                    dy += curl * (ti + 0.3);
+                    dx += cdx * clumpK * ti * 0.5;
                     l = len3(dx, dy, dz);
                     dx /= l; dy /= l; dz /= l;
                     x += dx * seg; y += dy * seg; z += dz * seg;
@@ -2509,11 +2632,13 @@ function buildFacialHair(ctx, persona, morph, quality, stubbleOnly) {
         return v > 0.05 ? smoothstep(0.05, 0.8, v) : 0;
     };
     const stubble = style === 'stubble';
-    const base = stubble ? 17000 : style === 'mustache' ? 480 : style === 'goatee' ? 7500 : style === 'full_beard' ? 22000 : 15000;
+    // (A lone moustache needs real density: a few hundred hairs read as
+    // translucent needles floating over the lip.)
+    const base = stubble ? 17000 : style === 'mustache' ? 1700 : style === 'goatee' ? 9000 : style === 'full_beard' ? 22000 : 15000;
     const roots = scatterRoots(ctx, rng, thresholded, thresholded, Math.round(base * quality * (0.6 + 0.5 * fh.density)));
     if (!roots.count) return null;
     const trim = (stubbleOnly ? 0.12 + 0.08 * fh.density : fh.trimLength || 0.8) * CM;
-    const segs = stubble ? 2 : trim > 0.012 ? 5 : 4;
+    const segs = stubble ? 2 : trim > 0.012 ? 6 : 4;
     const buffer = new StrandBuffer(roots.count * (segs + 1) + 100, morph, stubbleOnly ? 'stubble' : 'beard');
     const a = makeAnchor();
     const anchors = { s: [0, 0, 0, 0], w: [0, 0, 0, 0] };
@@ -2525,7 +2650,8 @@ function buildFacialHair(ctx, persona, morph, quality, stubbleOnly) {
         beardDirection(g, n, dir, style === 'full_beard');
         const edge = 1 - smoothstep(0.1, 0.6, roots.dens[k]);
         const isMoustache = g[1] > -3.0 && g[1] < -0.8 && Math.abs(g[0]) < 3.2 && g[2] > 9;
-        let len = trim * (0.65 + 0.6 * rng()) * (1 - 0.45 * edge);
+        // Edge hairs shorter, so the beard grades into stubble at its border.
+        let len = trim * (0.65 + 0.6 * rng()) * (1 - 0.65 * edge);
         const moHair = isMoustache && !stubble;
         if (moHair) {
             // Moustache hairs grow down and out from the philtrum and end just
@@ -2553,24 +2679,30 @@ function buildFacialHair(ctx, persona, morph, quality, stubbleOnly) {
         const cx = n[1] * dir[2] - n[2] * dir[1], cy = n[2] * dir[0] - n[0] * dir[2], cz = n[0] * dir[1] - n[1] * dir[0];
         const c = Math.cos(jit), s = Math.sin(jit);
         let ux = dir[0] * c + cx * s, uy = dir[1] * c + cy * s, uz = dir[2] * c + cz * s;
-        const curl = stubble ? (rng() - 0.5) * 0.7 : moHair ? (rng() - 0.5) * 0.25
-            : style === 'full_beard' ? (rng() - 0.5) * 0.16 + curlN * 0.55 + flowN * 0.15 : (rng() - 0.5) * 0.4 + flowN * 0.25;
-        const lift0 = stubble ? 0.35 + 0.25 * rng() : moHair ? 0.1 + 0.1 * rng() : 0.2 + 0.14 * rng();
+        // Every hair is curved: moustache hairs bend outwards over the lip
+        // (away from the philtrum), beard hairs follow coherent curl patches.
+        const sx = Math.sign(g[0]) || 1;
+        const curl = stubble ? (rng() - 0.5) * 0.7 : moHair ? sx * (0.25 + 0.35 * rng()) + (rng() - 0.5) * 0.25
+            : style === 'full_beard' ? (rng() - 0.5) * 0.3 + curlN * 0.7 + flowN * 0.15 : (rng() - 0.5) * 0.5 + flowN * 0.35 + curlN * 0.3;
+        // Low lift: hairs leave the skin at a shallow angle and lie down along it.
+        const lift0 = stubble ? 0.35 + 0.25 * rng() : moHair ? 0.05 + 0.08 * rng() : 0.12 + 0.12 * rng();
         let x = a.p[0] + n[0] * 0.0001, y = a.p[1] + n[1] * 0.0001, z = a.p[2] + n[2] * 0.0001;
         _pts[0] = x; _pts[1] = y; _pts[2] = z;
-        const maxH = stubble ? 0.0008 : Math.max(0.001, len * (style === 'full_beard' ? 0.42 : 0.3));
+        // (Close to the skin: the hairs lie in a thin layer instead of standing
+        // off it as straight needles.)
+        const maxH = stubble ? 0.0008 : Math.max(0.0008, len * (style === 'full_beard' ? 0.3 : 0.18));
         const hanging = !stubble && n[1] < -0.3;
         for (let i = 1; i <= segs; i++) {
             const ti = i / segs;
             const bc = Math.cos(curl * ti), bs = Math.sin(curl * ti);
             const vx = ux * bc + cx * bs, vy = uy * bc + cy * bs, vz = uz * bc + cz * bs;
-            const lift = lift0 * (1 - ti * 0.8);
+            const lift = lift0 * Math.pow(1 - ti, 1.5) - (stubble ? 0 : 0.06 * ti);
             x += (vx * (1 - lift) + n[0] * lift) * seg;
             y += (vy * (1 - lift) + n[1] * lift) * seg - (hanging ? seg * 0.3 * ti : 0);
             z += (vz * (1 - lift) + n[2] * lift) * seg;
             const o = i * 3;
             _pts[o] = x; _pts[o + 1] = y; _pts[o + 2] = z;
-            skinCollide(ctx, _pts, o, 0.0002 + (stubble ? 0 : 0.0006 * ti), hanging ? Infinity : maxH);
+            skinCollide(ctx, _pts, o, 0.0002 + (stubble ? 0 : 0.0004 * ti), hanging ? Math.max(maxH, len * 0.45) : maxH);
             x = _pts[o]; y = _pts[o + 1]; z = _pts[o + 2];
         }
         anchors.s[0] = morph.slot(a.i0); anchors.s[1] = morph.slot(a.i1); anchors.s[2] = morph.slot(a.i2); anchors.s[3] = 0;
@@ -2579,7 +2711,7 @@ function buildFacialHair(ctx, persona, morph, quality, stubbleOnly) {
         // Moustache: finer, partly translucent hairs so it shows structure
         // instead of reading as a solid slab; full beards slightly finer too.
         const mo = moHair ? 0.8 : style === 'full_beard' ? 0.85 : 1;
-        buffer.add(_pts, segs + 1, n, rng(), (0.8 + 0.4 * rng()) * (1 - 0.3 * edge) * mo, strandWhite(rng, greyP), (1 - 0.45 * edge) * (moHair ? 0.4 + 0.4 * rng() : 1), anchors, moHair ? rng() : lock);
+        buffer.add(_pts, segs + 1, n, rng(), (0.8 + 0.4 * rng()) * (1 - 0.3 * edge) * mo, strandWhite(rng, greyP), (1 - 0.45 * edge) * (moHair ? 0.8 + 0.2 * rng() : 1), anchors, moHair ? rng() : lock);
     }
     // (A lone moustache is a thin layer: little self-shadowing, so it does not
     // read as a dark pad.)
@@ -2658,8 +2790,12 @@ export class HairSystem {
         // Long styles: each ribbon stands for a few hairs so the mass reads full
         // (no see-through curtain); short crops slightly thicker for even cover.
         const longStyle = ['bob', 'shoulder', 'long', 'pixie', 'medium'].includes(hair.style);
+        const gatheredStyle = GATHER_STYLES.has(hair.style);
         const shortCutStyle = ['bald', 'bald_fringe', 'buzz', 'crew', 'short_side', 'side_part', 'swept', 'receding'].includes(hair.style);
-        sc.uHairWidth.value = (longStyle ? 0.00013 : hair.style === 'buzz' ? 0.00014 : 0.00011) * (hair.thickness || 1);
+        // (Slightly finer and less boosted than before: at the app framing each
+        // ribbon was a near-opaque 0.55 px band, which merged the mass into a
+        // smooth shell.)
+        sc.uHairWidth.value = (longStyle ? 0.000118 : hair.style === 'buzz' ? 0.00014 : 0.00011) * (hair.thickness || 1);
         sc.uSpecStrength.value = 0.22 * (1 - 0.4 * hair.grey) * (1 - smoothstep(0.1, 0.35, lum) * 0.35);
         sc.uSpecShift.value = 0.06 + (hair.curl || 0) * 0.05;
         sc.uSpecPower.value = longStyle ? 45 : 70;
@@ -2670,16 +2806,21 @@ export class HairSystem {
         sc.uRootDark.value = (shortCutStyle ? 0.78 : 0.62) + (shortCutStyle ? 0.15 : 0.25) * smoothstep(0.3, 0.9, hair.grey);
         sc.uTipLight.value = 0.1 + (hair.lighten || 0) * 0.6;
         sc.uVariation.value = 0.45 + (hair.lighten || 0);
-        sc.uLockVariation.value = longStyle ? 0.48 : 0.5;
+        sc.uLockVariation.value = longStyle ? 0.34 : 0.45;     // (strong per-lock tone reads as stripes at broadcast size)
         sc.uTransmission.value = 0.6 + smoothstep(0.05, 0.3, lum) * 0.6;
         // Short cuts lie close to the scalp: shadowed by it, little sheen.
         const shortCut = ['bald', 'bald_fringe', 'buzz', 'crew', 'short_side', 'side_part', 'swept', 'receding'].includes(hair.style);
         sc.uSkinOcclude.value = shortCut ? 0.6 : 0.25;
         sc.uSpecMax.value = shortCut ? 0.06 : 0.07;
-        sc.uCovAlpha.value = longStyle ? 0.3 : 0.45;
+        sc.uCovAlpha.value = longStyle ? 0.38 : 0.45;
         sc.uCovGain.value = 2;
         sc.uGreyBlend.value = Math.min(longStyle ? 0.85 : 0.7, hair.grey * (longStyle ? 1.3 : 0.9));
         sc.uTaper.value = longStyle ? 0.22 : 0.25;     // fine tapered ends (density carries the mass)
+        // Break the sheen into irregular patches (no stripy highlight band on a
+        // smooth shell); ends of hanging hair fade out over a longer stretch.
+        sc.uSpecWobble.value = longStyle || gatheredStyle ? 0.16 : 0.1;
+        sc.uSpecLockShift.value = longStyle || gatheredStyle ? 0.22 : 0.12;
+        sc.uTipFade.value = longStyle ? 0.62 : 0.75;
 
         // Beard: same melanin, a touch redder, greys earlier; matte.
         const fh = persona.facialHair;
@@ -2709,7 +2850,8 @@ export class HairSystem {
         }
         this.beard.uniforms.uHairWidth.value = 0.00012;
         // Full beards: sub-pixel hairs fade more, so the mass reads soft.
-        this.beard.uniforms.uCovAlpha.value = fh.style === 'full_beard' || fh.style === 'mustache' ? 0.62 : 0.75;
+        // (Lower = more boost for sub-pixel hairs: a full beard reads opaque.)
+        this.beard.uniforms.uCovAlpha.value = fh.style === 'full_beard' ? 0.5 : fh.style === 'mustache' ? 0.55 : 0.62;
         // A lone moustache: light roots and a soft sheen, so single hairs and
         // the skin between them read instead of a dark mass.
         if (fh.style === 'mustache') {
@@ -2749,20 +2891,22 @@ export class HairSystem {
         bu.uHairColor.value.copy(browC);
         // Grey brows: warm, muted salt and pepper (individual white hairs
         // among pigmented ones), never a pale band brighter than the skin.
-        bu.uHairWhite.value.copy(white).multiplyScalar(0.34).multiply(new THREE.Color(1.1, 1.0, 0.84));
+        bu.uHairWhite.value.copy(white).multiplyScalar(0.5).multiply(new THREE.Color(1.1, 1.0, 0.84));
         // True-coverage brows: real brow hair diameters (coarser than scalp
         // vellus); the soft fill at distance comes from coverage, not a boost.
-        bu.uHairWidth.value = (persona.female ? 0.0001 : 0.00012) * (1 + 0.2 * hair.grey);
+        bu.uHairWidth.value = (persona.female ? 0.00009 : 0.000105) * (1 + 0.2 * hair.grey);
         bu.uSpecStrength.value = 0.08;
         bu.uSpecPower.value = 40;
         bu.uRootDark.value = 0.7;
         bu.uTaper.value = 0.2;
-        bu.uCovGain.value = 3.0;       // each ribbon stands for a few hairs (overlap, shadow)
-        bu.uCovGainFar.value = persona.female ? 0.45 : 0.8;
+        bu.uCovGain.value = persona.female ? 2.6 : 2.3;       // each ribbon stands for a few hairs (overlap, shadow)
+        bu.uCovGainFar.value = persona.female ? 0.4 : 0.45;
         bu.uTransmission.value = 0.1;
         bu.uSkinOcclude.value = 1;
         bu.uSpecMax.value = 0.03;
-        bu.uGreyBlend.value = Math.min(0.2, hair.grey * 0.2);
+        // (Greying brows: pigmented hairs lighten too, so the brow stays one
+        // continuous soft band instead of dark dots among invisible ones.)
+        bu.uGreyBlend.value = Math.min(0.45, hair.grey * 0.5);
 
         // Lashes: near black-brown regardless of scalp colour.
         const lu = this.lash.uniforms;
@@ -2798,7 +2942,7 @@ export class HairSystem {
             if (s.uBrowThreshold) s.uBrowThreshold.value = (persona.female ? 0.7 : 0.62) - persona.brows.thickness * 0.2;
             // (Painted follicle shading under the strands: filtered, so it
             // carries part of the brow tone at distance without aliasing.)
-            if (s.uBrowDensity) s.uBrowDensity.value = 1.35 * ((persona.female ? 0.14 : 0.28) + persona.brows.density * (persona.female ? 0.14 : 0.22));
+            if (s.uBrowDensity) s.uBrowDensity.value = 1.35 * ((persona.female ? 0.15 : 0.22) + persona.brows.density * (persona.female ? 0.14 : 0.18));
             if (s.uBeardDensity) {
                 s.uBeardDensity.value = fh.style === 'none' ? (persona.female ? 0 : 0.2 + 0.15 * persona.ageT)
                     : fh.style === 'stubble' ? 0.7 + fh.density * 0.25 : fh.style === 'mustache' ? 0.3 : fh.style === 'goatee' ? 0.45 : 0.95;
@@ -2862,7 +3006,9 @@ export class HairSystem {
         const beardGeo = fh !== 'none' && fh !== 'stubble' ? buildFacialHair(ctx, persona, morph, quality, false) : null;
         let beardMs = performance.now() - t;
         yield* pause(); t = performance.now();
-        const stubbleGeo = !persona.female && fh !== 'none' && fh !== 'full_beard' ? buildFacialHair(ctx, persona, morph, quality, true) : null;
+        // (Also under full beards: the stubble ring is the soft edge between
+        // the beard and clean skin.)
+        const stubbleGeo = !persona.female && fh !== 'none' ? buildFacialHair(ctx, persona, morph, quality, true) : null;
         beardMs += performance.now() - t;
         timings.beard = Math.round(beardMs);
         yield* pause(); t = performance.now();
@@ -2909,6 +3055,27 @@ export class HairSystem {
             }
             if (this.userData.morph && self.morph) self.morph.update(influences, renderer.info.render.frame);
         };
+        // Shadow pass: the key light's shadow is filtered over several mm, so
+        // a sparse, wider-ribboned subset of the strands (the 'low' prefix)
+        // casts the same soft shadow at a third of the triangles.
+        const onBeforeShadow = function () {
+            const lodCounts = this.geometry.userData.lodCounts;
+            const g = this.geometry;
+            const u = this.userData.uniforms;
+            this.userData.shadowSaved = { start: g.drawRange.start, count: g.drawRange.count, width: u.uHairWidth.value };
+            const full = g.index.count;
+            const n = lodCounts[SHADOW_TIER] || full;
+            if (n < Math.min(full, g.drawRange.count)) {
+                g.setDrawRange(0, n);
+                u.uHairWidth.value = this.userData.lodBase.width * LOD_COMPENSATION[SHADOW_TIER].width;
+            }
+        };
+        const onAfterShadow = function () {
+            const s = this.userData.shadowSaved;
+            if (!s) return;
+            this.geometry.setDrawRange(s.start, s.count);
+            this.userData.uniforms.uHairWidth.value = s.width;
+        };
         const add = (geometry, mats, name, { cast = true, morphing = false, order = 0 } = {}) => {
             if (!geometry) return;
             const mesh = new THREE.Mesh(geometry, mats.material);
@@ -2923,6 +3090,10 @@ export class HairSystem {
             const u = mats.uniforms;
             mesh.userData.lodBase = { width: u.uHairWidth.value, cov: u.uCovAlpha.value, opacity: u.uOpacityScale.value };
             mesh.onBeforeRender = onBefore;
+            if (cast && geometry.userData.lodCounts) {
+                mesh.onBeforeShadow = onBeforeShadow;
+                mesh.onAfterShadow = onAfterShadow;
+            }
             meshes.push(mesh);
         };
         if (capGeo) {
