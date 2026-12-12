@@ -183,6 +183,7 @@ float skinThin;
 float skinAo;
 float skinMicroFade;
 float skinNeckEdge;
+float skinCorner;
 vec3 skinAlbedo;
 
 // Two-layer chromophore reflectance. Absorption spectra reduced to RGB
@@ -309,6 +310,11 @@ vec4 maps3 = texture2D( tSkinMaps3, vUv );
 // Lower neck edge: fade to the constants the chest-skin material uses so the
 // neckline meets the wardrobe chest mesh without a tone or AO step.
 skinNeckEdge = smoothstep( -0.1, -0.148, vRest.y ) * ( floor( vPart + 0.5 ) == 0.0 ? 1.0 : 0.0 );
+// Mouth-corner zone: the baked AO and age lines pool there into dirty marks.
+{
+    vec2 dc = vec2( abs( vRest.x ) - 0.026, vRest.y + 0.037 );
+    skinCorner = exp( -dot( dc, dc ) / ( 2.0 * 0.0065 * 0.0065 ) ) * step( 0.07, vRest.z );
+}
 maps.r = mix( maps.r, 0.193, skinNeckEdge );
 maps2.a = mix( maps2.a, 0.588, skinNeckEdge );
 maps3.r = mix( maps3.r, 0.373, skinNeckEdge );
@@ -346,8 +352,9 @@ float hbO = uHemoglobin * ( 0.64 + flush * 0.42 + mott2 * 0.45 + mott * 0.3 );
 // Vermilion: thin epidermis over dense capillaries, partly venous (dusky),
 // darker towards the parting line and the corners.
 float lipParting = smoothstep( 0.0045, 0.0, abs( vRest.y + 0.0335 ) ) * lips;
-float lipStriae = 0.5 + 0.5 * sin( vRest.x * 2300.0 + mott2 * 9.0 );
-hbO = mix( hbO, uHemoglobin * ( 1.15 + 0.75 * uLipStrength + uMakeup * 0.2 ) * ( 0.92 + 0.16 * lipStriae ), lips );
+// Fine vertical lip lines: irregular frequency and contrast, kept faint.
+float lipStriae = 0.5 + 0.5 * sin( vRest.x * ( 2100.0 + 500.0 * mott2 ) + mott2 * 14.0 + vRest.y * 400.0 );
+hbO = mix( hbO, uHemoglobin * ( 1.15 + 0.75 * uLipStrength + uMakeup * 0.2 ) * ( 0.96 + 0.07 * lipStriae ), lips );
 // Periorbital / temple venous tint and thin skin.
 float hbD = maps2.b * uPeri * 0.5 + 0.04 + lips * ( 0.16 - 0.06 * uMakeup ) + lipParting * 0.18;
 // Periorbital hyperpigmentation (darker, brownish lids and under-eye).
@@ -447,7 +454,14 @@ skinMidNormal = normal;
     float hR = texture2D( tSkinNormal, vUv + vec2( texel.x, 0.0 ) ).a;
     float hD = texture2D( tSkinNormal, vUv - vec2( 0.0, texel.y ) ).a;
     float hU = texture2D( tSkinNormal, vUv + vec2( 0.0, texel.y ) ).a;
-    vec2 wrinkleGrad = vec2( hR - hL, hU - hD ) * 5.0 * uAge;
+    // Neck rings from the age map read as stripes at broadcast distance:
+    // keep them faint below the jaw.
+    float neckZone = smoothstep( -0.085, -0.11, vRest.y );
+    // Low-frequency variation breaks long, evenly spaced lines into
+    // segments of varying depth (real furrows fade in and out).
+    float lineVar = texture2D( tSkinMicro, vUv * vec2( 3.1, 1.3 ) + 0.47 ).a;
+    lineVar = smoothstep( 0.25, 0.75, lineVar );
+    vec2 wrinkleGrad = vec2( hR - hL, hU - hD ) * 5.0 * uAge * ( 1.0 - 0.75 * neckZone ) * ( 0.35 + 1.0 * lineVar ) * ( 1.0 - 0.6 * skinCorner );
     vec2 nMicro = micro.xy * 2.0 - 1.0;
     // Pore visibility by region: strong on nose/cheeks, weak on lids and lips.
     float poreMask = ( 0.45 + 0.6 * skinOil + 0.25 * maps.r ) * ( 1.0 - 0.85 * skinLips ) * ( 1.0 - 0.9 * smoothstep( 0.1, 0.5, skinPeri ) );
@@ -462,13 +476,13 @@ skinMidNormal = normal;
     // Scattering normals: red sees only the macro shape, green half the folds.
     skinSmoothNormal = normalize( tbn * vec3( nMacro * 0.5 - wrinkleGrad * 0.2, 1.0 ) );
     skinMidNormal = normalize( tbn * vec3( detail * 0.8 + nMicro * microAmt * 0.25, 1.0 ) );
-    skinAo = mix( macro.b, 1.0, skinNeckEdge );
+    skinAo = mix( macro.b, 1.0, max( skinNeckEdge, skinCorner * 0.55 ) );
     // The neck mesh ends facing slightly down while the chest below faces
     // up: bend the last few centimetres towards the chest orientation so
     // shading under a high key light stays continuous across the neckline.
     if ( skinNeckEdge > 0.0 ) {
         vec3 upV = normalize( ( viewMatrix * vec4( 0.0, 1.0, 0.0, 0.0 ) ).xyz );
-        float tilt = skinNeckEdge * skinNeckEdge * 0.38;
+        float tilt = skinNeckEdge * skinNeckEdge * 0.22;
         normal = normalize( normal + upV * tilt );
         skinSmoothNormal = normalize( skinSmoothNormal + upV * tilt );
         skinMidNormal = normalize( skinMidNormal + upV * tilt );
@@ -560,7 +574,9 @@ skinInterior = 0.0;
 skinCurv = 0.12;
 skinThin = 0.0;
 #ifdef USE_COLOR
-    skinAo = vColor.r;
+    // The wardrobe's notch AO sits right where the neck crosses the chest;
+    // ignore it there so the crossing does not read as a dark seam.
+    skinAo = mix( vColor.r, 1.0, smoothstep( -0.2, -0.17, vRest.y ) );
 #else
     skinAo = 1.0;
 #endif
@@ -575,7 +591,8 @@ float hbO = uHemoglobin * ( 0.64 + 0.193 * uRedness * 0.42 + mott2 * 0.45 + mott
 vec3 albedo = skinChromophores( mel, hbO, 0.04, uCarotene );
 albedo *= 1.0 - skinCavity * 0.1 * skinMicroFade;
 float tone = texture2D( tSkinMicro, microUv * 0.21 + 0.71 ).a - 0.5;
-albedo *= 1.0 + tone * 0.07;
+float toneCm = texture2D( tSkinMicro, microUv * 0.061 + 0.29 ).a - 0.5;
+albedo *= 1.0 + tone * 0.1 + toneCm * ( 0.07 + 0.08 * uAge );
 skinAlbedo = albedo;
 diffuseColor.rgb = albedo;
 `;
@@ -610,6 +627,13 @@ skinMidNormal = normal;
     vec2 xy = nMeso * ( 0.08 + 0.06 * uAge ) + ( nMicro + nMicro2 * 0.5 ) * microAmt;
     normal = normalize( tbn * vec3( xy, 1.0 ) );
     skinMidNormal = normalize( tbn * vec3( xy * 0.5, 1.0 ) );
+    // Where the chest emerges from under the neck, lean towards the neck's
+    // (more vertical) orientation so the two shade alike across the crossing.
+    vec3 upV = normalize( ( viewMatrix * vec4( 0.0, 1.0, 0.0, 0.0 ) ).xyz );
+    float chestTop = smoothstep( -0.19, -0.163, vRest.y );
+    normal = normalize( normal - upV * dot( normal, upV ) * chestTop * 0.5 );
+    skinMidNormal = normalize( skinMidNormal - upV * dot( skinMidNormal, upV ) * chestTop * 0.5 );
+    skinSmoothNormal = normalize( skinSmoothNormal - upV * dot( skinSmoothNormal, upV ) * chestTop * 0.5 );
 }
 `;
 
@@ -675,7 +699,8 @@ export function applySkinPersona(s, persona) {
     s.uCarotene.value = sk.carotene;
     s.uRedness.value = sk.redness;
     s.uMottle.value = sk.mottle;
-    s.uPeri.value = sk.peri;
+    // Women: lighter under-eye (concealer / thicker tissue), less hollow look.
+    s.uPeri.value = sk.peri * (persona.female ? 0.6 : 1);
     s.uMakeup.value = sk.makeup;
     s.uSpotAmount.value = sk.spots;
     s.uSpotOffset.value.set(sk.spotOffset[0], sk.spotOffset[1]);
@@ -684,6 +709,8 @@ export function applySkinPersona(s, persona) {
     // varied per persona (deterministic from the spot offset hash).
     const lipVar = sk.spotOffset ? sk.spotOffset[1] : 0.5;
     s.uLipStrength.value = persona.female ? 0.25 + lipVar * 0.45 : lipVar * 0.12;
-    s.uAge.value = Math.min(1, 0.1 + persona.ageT * 0.95);
+    // Women: finer skin texture and lines at the same age (thicker
+    // subcutaneous fat, skincare); men keep the full age term.
+    s.uAge.value = Math.min(1, 0.1 + persona.ageT * (persona.female ? 0.7 : 0.95));
     s.uMicroStrength.value = 0.34 + persona.ageT * 0.16 + (persona.female ? -0.06 : 0.04);
 }

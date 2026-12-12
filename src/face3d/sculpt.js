@@ -113,13 +113,21 @@ export function sculptIdentity(positions, normals, ranges, persona) {
             // Soft-tissue ageing (folds, bags, hollows) on the face only.
             if (i < ranges.face[1]) {
                 const ageAmt = Math.max(0, (age - 0.15) / 0.85);
-                const [an, ad] = ageDisplacement(x, y, z, ageAmt);
+                // Women keep more mid-face fat with age: gentler folds/hollows.
+                const [an, ad] = ageDisplacement(x, y, z, ageAmt * (female ? 0.6 : 1));
                 x += nx * an; y += ny * an - ad; z += nz * an;
+                if (female) {
+                    // Soft malar fat pad and a little lip volume.
+                    const malar = gauss3(Math.abs(x), y, z, 0.038, 0.0, 0.088, 0.013);
+                    const lipFull = gauss3(x, y, z, 0, -0.0335, 0.113, 0.0075);
+                    const soft = 0.0011 * malar + 0.0007 * lipFull;
+                    x += nx * soft; y += ny * soft; z += nz * soft;
+                }
             }
             // Bone definition: leaner faces show the zygomatic arch, a hollow
             // below it and a crisper mandibular angle; fuller faces soften all.
             if (i < ranges.face[1]) {
-                const lean = Math.max(-0.6, Math.min(1, (0.55 - b.fullness) * 1.6 + age * 0.35));
+                const lean = Math.max(-0.6, Math.min(1, (0.55 - b.fullness) * 1.6 + age * 0.35)) * (female ? 0.35 : 1);
                 const ax = Math.abs(x);
                 const zyg = gauss3(ax, y, z, 0.05, 0.014, 0.075, 0.011);
                 const hollow = gauss3(ax, y, z, 0.046, -0.018, 0.08, 0.01);
@@ -161,6 +169,12 @@ export function sculptIdentity(positions, normals, ranges, persona) {
                 x *= f;
                 z = NECK_CZ + dz * f;
             }
+        }
+        // Female faces: slightly wider cheeks and lower face (the base mesh
+        // reads long and narrow at female head scale).
+        if (female) {
+            const w = Math.exp(-((y + 0.025) ** 2) / (2 * 0.032 * 0.032)) * smoothstep(-0.05, 0.01, z);
+            x *= 1 + 0.04 * w;
         }
         // Uniform head scale around the head centre.
         const s = b.headScale;

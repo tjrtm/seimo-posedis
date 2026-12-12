@@ -309,7 +309,7 @@ export class BroadcastPost {
                 tDepth: { value: this.sceneTarget.depthTexture },
                 tBloom: { value: this.bloomA.texture },
                 tAo: { value: this.aoA.texture },
-                uAoStrength: { value: 0.65 },
+                uAoStrength: { value: 0.52 },
                 uResolution: { value: new THREE.Vector2(2, 2) },
                 uNear: { value: 0.1 },
                 uFar: { value: 10 },
@@ -325,8 +325,8 @@ export class BroadcastPost {
                 uAberration: { value: 0.35 },
                 uFocusBand: { value: 0.18 },
                 uSharpen: { value: 0.6 },
-                uWhiteBalance: { value: new THREE.Vector3(0.97, 1.0, 1.035) },
-                uContrast: { value: 0.22 }
+                uWhiteBalance: { value: new THREE.Vector3(0.985, 1.0, 1.02) },
+                uContrast: { value: 0.26 }
             },
             vertexShader: FULLSCREEN_VS,
             fragmentShader: FINAL_FS,

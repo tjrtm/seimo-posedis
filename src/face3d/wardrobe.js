@@ -46,13 +46,13 @@ export class TorsoModel {
         this.neck = neck;               // { cx, cz, a, b, y, profile, smooth }
         this.female = persona.female;
         const build = persona.build;
-        const scale = build.headScale / (this.female ? 0.94 : 1);
+        const scale = build.headScale / (this.female ? 0.965 : 1);
         // Jacket shoulder half-width (padded); the body is inside that.
-        this.shoulder = (this.female ? 0.2 : 0.243) * (0.975 + build.fullness * 0.05) * scale;
+        this.shoulder = (this.female ? 0.19 : 0.243) * (0.975 + build.fullness * 0.05) * scale;
         this.bodyShoulder = this.shoulder - JACKET_OFFSET - 0.006;
         this.chest = (this.female ? 0.094 : 0.108) + build.fullness * 0.014;
         this.slope = this.female ? 2.6 : 2.85;          // dx/dy of the shoulder line (~19 deg)
-        this.yTrap = this.female ? -0.138 : -0.142;      // neck-shoulder point (collar band side bottom)
+        this.yTrap = this.female ? -0.124 : -0.142;      // neck-shoulder point (higher on women: shorter visible neck)
         this.aNeck = neck.a + 0.0015;
         this.yAcromion = this.yTrap - (this.bodyShoulder - this.aNeck) / this.slope;
         this.yTop = -0.09;

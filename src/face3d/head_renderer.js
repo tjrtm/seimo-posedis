@@ -699,7 +699,7 @@ export class HeadRenderer {
         e.uPupilRadius.value = persona.eyes.pupil;
         e.uScleraRed.value = 0.2 + persona.ageT * 0.5;
         this.mouthUniforms.uTeethColor.value.setRGB(...persona.teeth);
-        this.lashUniforms.uLashDensity.value = persona.female ? 1.15 : 0.9;
+        this.lashUniforms.uLashDensity.value = persona.female ? 1.0 : 0.9;
 
         this.wardrobe = built.wardrobe;
         this.torso = built.wardrobe.torso;
@@ -964,7 +964,7 @@ export class HeadRenderer {
         // Slight resting upper-lid droop: the source rig's neutral eyes are wide open.
         // Fades as the gaze drops: eyeLookDown already lowers the lids.
         const lookDown = Math.max(+bs.eyeLookDownLeft || 0, +bs.eyeLookDownRight || 0);
-        const lidRest = 0.2 * (1 - Math.min(1, lookDown * 1.5));
+        const lidRest = 0.17 * (1 - Math.min(1, lookDown * 1.5));
         // Lids move together (only a trace of per-side difference survives),
         // so expression noise never leaves one eye half-closed.
         const blinkAvg = ((+bs.eyeBlinkLeft || 0) + (+bs.eyeBlinkRight || 0)) * 0.5;

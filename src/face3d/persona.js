@@ -357,12 +357,14 @@ export function derivePersona(info = {}) {
         ageT,
         identity: plausibleIdentity,
         build: {
-            headScale: (female ? 0.94 : 1.0) * (0.98 + rng() * 0.05),
-            fullness: Math.max(0, Math.min(1, rng() * 0.75 + ageT * 0.25)),
+            // Female heads ~96% of male; the torso is scaled separately
+            // (TorsoModel divides this base out) so the head is not dwarfed.
+            headScale: (female ? 0.965 : 1.0) * (0.98 + rng() * 0.05),
+            fullness: Math.max(0, Math.min(1, rng() * 0.75 + ageT * 0.25 + (female ? 0.12 : 0))),
             jaw: rng() * 2 - 1,
             browRidge: female ? -0.6 - rng() * 0.3 : rng() * 0.7,
             nose: (rng() * 2 - 1) * 0.6,
-            neck: female ? 0.86 : 1.0 + rng() * 0.08
+            neck: female ? 0.95 : 1.0 + rng() * 0.08
         },
         skin: {
             base: skin,

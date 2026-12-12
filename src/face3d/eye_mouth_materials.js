@@ -12,7 +12,7 @@ export function createEyeUniforms() {
         uIrisInner: { value: new THREE.Color(0.35, 0.22, 0.08) },
         uIrisOuter: { value: new THREE.Color(0.12, 0.2, 0.26) },
         uIrisSeed: { value: 0.3 },
-        uScleraTint: { value: new THREE.Color(0.62, 0.58, 0.54) },
+        uScleraTint: { value: new THREE.Color(0.56, 0.52, 0.485) },
         uScleraRed: { value: 0.3 },
         uCorneaHeight: { value: 0.0024 }
     };
@@ -261,7 +261,7 @@ export function createEyeOcclusionMaterial(deformUniforms) {
                 upper = upper * upper * (3.0 - 2.0 * upper);
                 float lower = smoothstep(0.32, 0.0, lv);
                 float corners = smoothstep(0.28, 0.0, lu) + smoothstep(0.72, 1.0, lu);
-                diffuseColor.a = clamp(upper * 0.82 + lower * 0.38 + corners * 0.45, 0.0, 0.9);
+                diffuseColor.a = clamp(upper * 0.68 + lower * 0.22 + corners * 0.36, 0.0, 0.85);
             }
             `]
         ]

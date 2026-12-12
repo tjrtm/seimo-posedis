@@ -60,7 +60,7 @@ export function createStudioEnvironment(renderer) {
 }
 
 // Broadcast portrait setup (directions towards the lights, subject space).
-const KEY_COLOR = 0xfff6ee;     // ~5300 K, close to the white balance
+const KEY_COLOR = 0xfff1e4;     // ~5000 K, slightly warmer than the white balance
 const FILL_COLOR = 0xe4ecff;    // ~7000 K
 const KEY_DIR = new THREE.Vector3(-0.53, 0.5, 0.68).normalize();
 const FILL_DIR = new THREE.Vector3(0.78, 0.08, 0.62).normalize();
@@ -69,7 +69,7 @@ export function createStudioLights(scene) {
     const group = new THREE.Group();
     group.name = 'studio-lights';
 
-    const key = new THREE.DirectionalLight(KEY_COLOR, 2.8);
+    const key = new THREE.DirectionalLight(KEY_COLOR, 3.05);
     key.position.copy(KEY_DIR).multiplyScalar(2.3).add(new THREE.Vector3(0, 0, 0.02));
     key.target.position.set(0, 0, 0.02);
     key.castShadow = true;
@@ -87,7 +87,7 @@ export function createStudioLights(scene) {
     key.shadow.blurSamples = 16;
     group.add(key, key.target);
 
-    const fill = new THREE.DirectionalLight(FILL_COLOR, 0.22);
+    const fill = new THREE.DirectionalLight(FILL_COLOR, 0.18);
     fill.position.copy(FILL_DIR).multiplyScalar(2.0);
     group.add(fill);
 
