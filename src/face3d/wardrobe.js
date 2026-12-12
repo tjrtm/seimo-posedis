@@ -551,6 +551,19 @@ const cylUv = torso => p => {
  * options.skinColor: linear THREE.Color of the face skin (for open necklines).
  */
 export function buildWardrobe(persona, neck, deformUniforms, options = {}) {
+    const steps = buildWardrobeSteps(persona, neck, deformUniforms, options);
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    return step.value;
+}
+
+/**
+ * Same as buildWardrobe, as a generator that yields between garment pieces
+ * so the renderer can spread a speaker change over several frames. Nothing
+ * here touches the scene or shared state; the result is the generator's
+ * return value.
+ */
+export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {}) {
     const group = new THREE.Group();
     group.name = 'wardrobe';
     const torso = new TorsoModel(neck, persona);
@@ -666,11 +679,12 @@ export function buildWardrobe(persona, neck, deformUniforms, options = {}) {
 
     // ================================================================ SKIN
     if (openShirt || top === 'blouse') {
-        const sc = options.skinColor
-            ? options.skinColor.clone()
-            : new THREE.Color(persona.skin.base[0] * 0.8, persona.skin.base[1] * 0.72, persona.skin.base[2] * 0.68);
-        const chestMat = ownMaterial(new THREE.MeshPhysicalMaterial({
-            color: sc.multiplyScalar(1.0), roughness: 0.5, sheen: 0.25, sheenColor: new THREE.Color(0.35, 0.22, 0.18),
+        // The skin pipeline may supply its own material (options.chestMaterial,
+        // not disposed here); otherwise a plain stand-in in the persona's
+        // base skin colour, without any extra tone adjustment.
+        const chestMat = options.chestMaterial || ownMaterial(new THREE.MeshPhysicalMaterial({
+            color: options.skinColor ? options.skinColor.clone() : new THREE.Color(...persona.skin.base),
+            roughness: 0.5, sheen: 0.25, sheenColor: new THREE.Color(0.35, 0.22, 0.18),
             specularIntensity: 0.35, envMapIntensity: 0.55, vertexColors: true
         }));
         const vDepth = top === 'blouse' ? -0.225 : -0.2;
@@ -688,6 +702,7 @@ export function buildWardrobe(persona, neck, deformUniforms, options = {}) {
         }, uv), torso), chestMat, 'chest-skin', { cast: false });
     }
 
+    yield 'skin';
     // ================================================================ SHIRT / TOP
     const shirtPattern = female ? 'plain' : pickPattern(rng, [['plain', 5], ['fine', 2], ['stripe', 1.2]]);
     const shirtMat = ownMaterial(fabricMaterial(cl.shirt, top === 'crew' ? 'knit' : top === 'blouse' ? 'satin' : 'cotton', {
@@ -780,6 +795,7 @@ export function buildWardrobe(persona, neck, deformUniforms, options = {}) {
         }
     }
 
+    yield 'shirt';
     // ---- Collar band + fall with spread points (shirts).
     if (top === 'shirt') {
         const gap = openShirt ? 0.42 : 0.003;
@@ -846,6 +862,7 @@ export function buildWardrobe(persona, neck, deformUniforms, options = {}) {
         }
     }
 
+    yield 'collar';
     // ================================================================ TIE
     function tieHalfWidth(y) {
         if (!knot) return 0;
@@ -902,6 +919,7 @@ export function buildWardrobe(persona, neck, deformUniforms, options = {}) {
         add(gridGeometry(60, 24, bladeAt, p => [p.x - cx, p.y], 0.06), tieMat, 'tie-blade');
     }
 
+    yield 'tie';
     // ================================================================ JACKET
     const jacketPattern = pickPattern(rng, female ? [['plain', 6], ['check', 0.6]] : [['plain', 6], ['pin', 1], ['chalk', 0.7], ['check', 0.5]]);
     const jacketMat = ownMaterial(fabricMaterial(cl.suit, 'wool', {
@@ -953,11 +971,24 @@ export function buildWardrobe(persona, neck, deformUniforms, options = {}) {
 
     {
         const rows = 90, cols = 150;
+        // Front edge angle as a lookup table over height (the bisection per
+        // vertex and iteration dominated the build time).
+        const edgeN = 640, edgeTop = -0.09;
+        const edgeTable = new Float32Array(edgeN + 1);
+        for (let i = 0; i <= edgeN; i++) {
+            const y = lerp(edgeTop, yBottom, i / edgeN);
+            edgeTable[i] = torso.phiForX(y, Math.max(0, rollX(y) - 0.003), JACKET_OFFSET);
+        }
+        const edgeAt = y => {
+            const f = clamp((edgeTop - y) / (edgeTop - yBottom), 0, 1) * edgeN;
+            const i = Math.min(edgeN - 1, Math.floor(f));
+            return lerp(edgeTable[i], edgeTable[i + 1], f - i);
+        };
         add(fixWinding(gridGeometry(rows, cols, (u, v, p) => {
             let y = lerp(-0.12, yBottom, u);
             let phi = 0;
             for (let it = 0; it < 3; it++) {
-                const edge = torso.phiForX(y, Math.max(0, rollX(y) - 0.003), JACKET_OFFSET);
+                const edge = edgeAt(y);
                 phi = edge + v * (Math.PI * 2 - 2 * edge);
                 const vv = phiToV(Math.abs(Math.atan2(Math.sin(phi), Math.cos(phi))), phiF0);
                 const topY = lapels ? collarFoldY(vv) - 0.001 : lerp(-0.128, -0.125, hb(phi));
@@ -985,6 +1016,7 @@ export function buildWardrobe(persona, neck, deformUniforms, options = {}) {
         }, uv, jTile), torso), jacketMat, 'jacket');
     }
 
+    yield 'jacket';
     if (lapels) {
         // ---- Lapels: Coons patch between roll line, gorge/notch edge and outer edge.
         for (const side of [-1, 1]) {
@@ -1092,6 +1124,7 @@ export function buildWardrobe(persona, neck, deformUniforms, options = {}) {
         }, uv, jTile), torso), jacketMat, 'jacket-neckline');
     }
 
+    yield 'lapels';
     // ---- Breast welt pocket (wearer's left), optional pocket square.
     {
         const py = -0.33 + (female ? 0.03 : 0);
@@ -1186,6 +1219,7 @@ export function buildWardrobe(persona, neck, deformUniforms, options = {}) {
         disposables.push(beads.geometry);
     }
 
+    yield 'trims';
     // ---- Contact shadow of the collar/neckline on the neck (multiply blend).
     {
         const aoMat = ownMaterial(new THREE.MeshBasicMaterial({

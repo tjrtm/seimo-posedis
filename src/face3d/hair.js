@@ -122,6 +122,8 @@ function createStrandUniforms() {
         uSpecPower: { value: 120 },
         uSpecStrength: { value: 0.3 },
         uTransmission: { value: 0.5 },
+        uSkinOcclude: { value: 0 },
+        uSpecMax: { value: 0.12 },
         uOpacityScale: { value: 1 },
         uMorphTex: { value: null }
     };
@@ -211,6 +213,8 @@ uniform float uSpecShift;
 uniform float uSpecPower;
 uniform float uSpecStrength;
 uniform float uTransmission;
+uniform float uSkinOcclude;
+uniform float uSpecMax;
 uniform float uOpacityScale;
 varying vec3 vHairT;
 varying vec4 vHairData;
@@ -230,11 +234,14 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     vec3 H = normalize( L + V );
     float rnd = vHairData.z;
     float NL = dot( N, L );
+    // Strands lying on the skin (facial hair, short cuts) are shadowed by it:
+    // lights from behind the skin plane (rim lights) do not reach them.
+    float skinLit = mix( 1.0, smoothstep( -0.02, 0.45, NL ), uSkinOcclude );
     // Diffuse: Kajiya-Kay with a soft wrap through the hair volume.
     float TL = dot( T, L );
     float sinTL = sqrt( max( 0.0, 1.0 - TL * TL ) );
     float wrap = saturate( NL * 0.55 + 0.45 );
-    vec3 diffuse = material.diffuseColor * mix( 0.45, 1.0, sinTL ) * wrap * 0.9;
+    vec3 diffuse = material.diffuseColor * mix( 0.45, 1.0, sinTL ) * wrap * 0.9 * skinLit;
     // R lobe shifted towards the root (white), TRT towards the tip (tinted),
     // with per-strand shift noise (cuticle tilt / strand twist).
     float jitter = fract( rnd * 37.1 ) - 0.5;
@@ -244,13 +251,16 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     float th2 = dot( T2, H );
     float spec1 = pow( sqrt( max( 0.0, 1.0 - th1 * th1 ) ), uSpecPower );
     float spec2 = pow( sqrt( max( 0.0, 1.0 - th2 * th2 ) ), uSpecPower * 0.3 );
-    float facing = smoothstep( -0.15, 0.35, NL );
-    vec3 spec = vec3( spec1 ) * 0.75 + hairBase * 1.6 * spec2;
-    // Transmission (TT): back light glowing through the fibres.
+    float facing = smoothstep( -0.15, 0.35, NL ) * skinLit;
+    // Highlights are clamped: a sub-pixel strand must never flash brighter
+    // than a soft sheen (avoids glitter on thin, dark hair).
+    vec3 spec = min( ( vec3( spec1 ) * 0.75 + hairBase * 1.6 * spec2 ) * uSpecStrength, vec3( uSpecMax ) );
+    // Transmission (TT): back light through the fibres. Energy bounded by the
+    // albedo; only outer, unoccluded strands away from the skin glow.
     float back = pow( saturate( dot( -L, V ) ), 6.0 );
-    vec3 tt = material.diffuseColor * 2.4 * back * uTransmission * ( 0.4 + 0.6 * vHairData.y );
+    vec3 tt = material.diffuseColor * back * uTransmission * ( 0.3 + 0.7 * vHairData.y ) * hairOcclusion * ( 1.0 - uSkinOcclude );
     reflectedLight.directDiffuse += directLight.color * ( diffuse + tt ) * hairOcclusion;
-    reflectedLight.directSpecular += directLight.color * spec * uSpecStrength * facing * hairOcclusion * hairOcclusion;
+    reflectedLight.directSpecular += directLight.color * spec * facing * hairOcclusion * hairOcclusion;
 }
 #undef RE_Direct
 #define RE_Direct RE_Direct_Hair
@@ -282,7 +292,7 @@ const HAIR_ALBEDO = /* glsl */`
 
 const HAIR_AO = /* glsl */`
 reflectedLight.indirectDiffuse *= hairOcclusion * 0.85;
-reflectedLight.indirectSpecular *= hairOcclusion * hairOcclusion * 0.3;
+reflectedLight.indirectSpecular *= hairOcclusion * hairOcclusion * 0.3 * ( 1.0 - 0.8 * uSkinOcclude );
 `;
 
 function createStrandMaterials(deformUniforms, uniforms, cacheKey, morph) {
@@ -1854,27 +1864,40 @@ export class HairSystem {
         sc.uTipLight.value = 0.1 + (hair.lighten || 0) * 0.6;
         sc.uVariation.value = 0.45 + (hair.lighten || 0);
         sc.uLockVariation.value = 0.5;
-        sc.uTransmission.value = 0.35 + smoothstep(0.05, 0.3, lum) * 0.4;
+        sc.uTransmission.value = 0.6 + smoothstep(0.05, 0.3, lum) * 0.6;
+        // Short cuts lie close to the scalp: shadowed by it, little sheen.
+        const shortCut = ['bald', 'bald_fringe', 'buzz', 'crew', 'short_side', 'side_part', 'swept', 'receding'].includes(hair.style);
+        sc.uSkinOcclude.value = shortCut ? 0.6 : 0.25;
+        sc.uSpecMax.value = shortCut ? 0.06 : 0.1;
+        sc.uCovAlpha.value = 0.55;
 
         // Beard: same melanin, a touch redder, greys earlier; matte.
         const fh = persona.facialHair;
         const beardPig = pigS.clone().multiply(new THREE.Color(1.0 + 0.12 * (fh.redTint || 0), 0.95, 0.88)).multiplyScalar(0.9);
+        // Facial hair lies on the skin: shadowed by it (no rim-light glitter),
+        // highlights clamped low, coverage-true alpha (no pixel-width boost).
         for (const u of [this.beard.uniforms, this.stubble.uniforms]) {
             u.uHairColor.value.copy(beardPig);
-            u.uHairWhite.value.copy(white).multiplyScalar(0.8);
-            u.uSpecStrength.value = 0.05;
-            u.uSpecPower.value = 30;
+            u.uHairWhite.value.copy(white).multiplyScalar(0.62);
+            u.uSpecStrength.value = 0.04;
+            u.uSpecPower.value = 24;
             u.uSpecShift.value = 0.1;
-            u.uRootDark.value = 0.55;
-            u.uTransmission.value = 0.2;
-            u.uVariation.value = 0.6;
+            u.uRootDark.value = 0.45;
+            u.uTipLight.value = 0.05;
+            u.uTransmission.value = 0.15;
+            u.uVariation.value = 0.5;
+            u.uSkinOcclude.value = 1;
+            u.uSpecMax.value = 0.025;
         }
         this.beard.uniforms.uHairWidth.value = 0.00012;
+        this.beard.uniforms.uCovAlpha.value = 0.75;
+        this.beard.uniforms.uSkinOcclude.value = 0.8;
         this.stubble.uniforms.uHairWidth.value = 0.00006;
         this.stubble.uniforms.uTaper.value = 0.5;
-        this.stubble.uniforms.uCovAlpha.value = 0.85;
-        this.stubble.uniforms.uOpacityScale.value = 0.8;
-        this.stubble.uniforms.uHairWhite.value.multiplyScalar(0.8);
+        this.stubble.uniforms.uCovAlpha.value = 1;
+        this.stubble.uniforms.uOpacityScale.value = 1;
+        this.stubble.uniforms.uSpecMax.value = 0.01;
+        this.stubble.uniforms.uHairWhite.value.multiplyScalar(0.7);
 
         // Brows: darker and less saturated than scalp hair.
         const bu = this.brow.uniforms;
@@ -1882,14 +1905,17 @@ export class HairSystem {
         const bl = linearLuma(browC);
         browC.lerp(new THREE.Color(bl, bl, bl), 0.2).multiplyScalar(0.62 + 0.25 * (1 - smoothstep(0.02, 0.2, bl)));
         bu.uHairColor.value.copy(browC);
-        bu.uHairWhite.value.copy(white);
+        // Grey brows: muted salt and pepper, never brighter than the skin.
+        bu.uHairWhite.value.copy(white).multiplyScalar(0.55);
         bu.uHairWidth.value = 0.00009;
-        bu.uSpecStrength.value = 0.14;
-        bu.uSpecPower.value = 60;
+        bu.uSpecStrength.value = 0.08;
+        bu.uSpecPower.value = 40;
         bu.uRootDark.value = 0.7;
         bu.uTaper.value = 0.2;
-        bu.uCovAlpha.value = 0.5;
-        bu.uTransmission.value = 0.2;
+        bu.uCovAlpha.value = 0.7;
+        bu.uTransmission.value = 0.1;
+        bu.uSkinOcclude.value = 1;
+        bu.uSpecMax.value = 0.03;
 
         // Lashes: near black-brown regardless of scalp colour.
         const lu = this.lash.uniforms;
@@ -1904,6 +1930,8 @@ export class HairSystem {
         lu.uCovAlpha.value = 0.45;
         lu.uVariation.value = 0.2;
         lu.uTransmission.value = 0.1;
+        lu.uSkinOcclude.value = 0.3;
+        lu.uSpecMax.value = 0.05;
 
         // Hair cap: dense hair seen at the base reads darker than single strands.
         const capC = pigS.clone().lerp(white, hair.grey * 0.75).multiplyScalar(0.55);

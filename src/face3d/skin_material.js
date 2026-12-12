@@ -260,7 +260,7 @@ void RE_Direct_Skin( const in IncidentLight directLight, const in vec3 geometryP
     vec3 Lt = normalize( L + skinSmoothNormal * 0.35 );
     float back = pow( saturate( dot( geometryViewDir, -Lt ) ), 3.0 ) * 0.8 + saturate( -nlR ) * 0.25;
     vec3 transTint = skinAlbedo * vec3( 1.0, 0.32, 0.22 );
-    reflectedLight.directDiffuse += directLight.color * back * skinThin * uTranslucency * transTint * 0.55;
+    reflectedLight.directDiffuse += directLight.color * back * skinThin * uTranslucency * transTint * 0.38;
 }
 #undef RE_Direct
 #define RE_Direct RE_Direct_Skin
@@ -295,7 +295,10 @@ skinCurv = clamp( maps3.a * 0.8 * uSssWidth + 0.1, 0.0, 0.7 );
 skinThin = maps3.b;
 
 // --- chromophores
-float lips = maps.g;
+// Feathered vermilion mask: the colour change fades in over the border
+// instead of reading as an outlined, painted lip.
+float lips = smoothstep( 0.05, 1.0, maps.g );
+lips *= lips * ( 3.0 - 2.0 * lips );
 float mott = maps2.a - 0.5;
 float mott2 = texture2D( tSkinMaps2, vUv * 3.7 + 0.31 ).a - 0.5;      // finer blotchiness
 float spotField = texture2D( tSkinMicro, microUv * 0.43 + uSpotOffset ).b;
@@ -305,28 +308,28 @@ float mel = uMelanin * ( 1.0 + ( maps3.r - 0.5 ) * 0.9 + mott * uMottle * 0.35 )
 mel += spot * ( 0.1 + uMelanin * 0.32 );
 mel *= 1.0 + 0.15 * lips;
 float flush = maps.r * uRedness * ( 1.0 - 0.6 * smoothstep( 0.15, 0.6, maps2.b ) ) * ( 1.0 - 0.45 * maps3.b * ( 1.0 - lips ) );
-float hbO = uHemoglobin * ( 0.62 + flush * 0.55 + mott2 * 0.4 + mott * 0.25 );
+float hbO = uHemoglobin * ( 0.64 + flush * 0.42 + mott2 * 0.45 + mott * 0.3 );
 // Vermilion: thin epidermis over dense capillaries, partly venous (dusky),
 // darker towards the parting line and the corners.
 float lipParting = smoothstep( 0.0045, 0.0, abs( vRest.y + 0.0335 ) ) * lips;
 float lipStriae = 0.5 + 0.5 * sin( vRest.x * 2300.0 + mott2 * 9.0 );
-hbO = mix( hbO, uHemoglobin * ( 1.7 + 1.2 * uLipStrength + uMakeup * 0.3 ) * ( 0.9 + 0.2 * lipStriae ), lips );
+hbO = mix( hbO, uHemoglobin * ( 1.15 + 0.75 * uLipStrength + uMakeup * 0.2 ) * ( 0.92 + 0.16 * lipStriae ), lips );
 // Periorbital / temple venous tint and thin skin.
-float hbD = maps2.b * uPeri * 0.5 + 0.04 + lips * ( 0.24 - 0.1 * uMakeup ) + lipParting * 0.25;
+float hbD = maps2.b * uPeri * 0.5 + 0.04 + lips * ( 0.16 - 0.06 * uMakeup ) + lipParting * 0.18;
 // Periorbital hyperpigmentation (darker, brownish lids and under-eye).
 mel += maps2.b * uPeri * ( 0.12 + uMelanin * 0.3 );
 float car = uCarotene * ( 1.0 - 0.6 * lips );
 vec3 albedo = skinChromophores( mel, hbO, hbD, car );
 // Less dermal collagen scattering in the vermilion: darker overall.
-albedo *= ( 1.0 - 0.22 * lips ) * ( 1.0 - 0.18 * lipParting );
-// Vermilion border (white roll): slightly paler rim around the lips.
-albedo *= 1.0 + 0.07 * lips * ( 1.0 - lips ) * 4.0;
+albedo *= ( 1.0 - 0.12 * lips ) * ( 1.0 - 0.15 * lipParting );
+// Vermilion border (white roll): a faint paler rim around the lips.
+albedo *= 1.0 + 0.03 * lips * ( 1.0 - lips ) * 4.0;
 // Fine pore cavities trap light; mm-scale tonal unevenness.
 albedo *= 1.0 - skinCavity * 0.1 * skinMicroFade;
 float tone = texture2D( tSkinMicro, microUv * 0.21 + 0.71 ).a - 0.5;
 albedo *= 1.0 + tone * 0.07 * ( 1.0 - lips );
 // Optional subtle lip colour (makeup) on top of the natural vermilion.
-albedo = mix( albedo, uLipColor, lips * uMakeup * 0.28 );
+albedo = mix( albedo, uLipColor, lips * uMakeup * 0.18 );
 
 // Brows painted under the strand geometry (fills gaps, follicle density).
 float browField = maps.b;
@@ -350,7 +353,9 @@ float scalpNoise = texture2D( tSkinMicro, microUv * 0.37 ).a;
 albedo = mix( albedo, uHairColor * ( 0.75 + 0.5 * scalpNoise ), clamp( scalp, 0.0, 1.0 ) * 0.92 );
 
 // Interiors.
-albedo = mix( albedo, vec3( 0.32, 0.09, 0.09 ), mouthSocket * 0.85 );
+// Wet inner-lip mucosa: muted rose near the lips, darker inside.
+vec3 mucosa = mix( albedo * vec3( 0.86, 0.62, 0.6 ), vec3( 0.26, 0.1, 0.095 ), mouthDepth );
+albedo = mix( albedo, mucosa, mouthSocket * 0.9 );
 albedo *= 1.0 - mouthSocket * mouthDepth * 0.75;
 albedo = mix( albedo, albedo * vec3( 0.75, 0.55, 0.55 ), eyeSocket );
 
@@ -497,7 +502,10 @@ export function applySkinPersona(s, persona) {
     s.uSpotAmount.value = sk.spots;
     s.uSpotOffset.value.set(sk.spotOffset[0], sk.spotOffset[1]);
     s.uLipColor.value.setRGB(sk.lip[0], sk.lip[1], sk.lip[2]);
-    s.uLipStrength.value = persona.female ? 0.7 : 0.25;
+    // Natural vermilion contrast: men only slightly redder than skin, women
+    // varied per persona (deterministic from the spot offset hash).
+    const lipVar = sk.spotOffset ? sk.spotOffset[1] : 0.5;
+    s.uLipStrength.value = persona.female ? 0.25 + lipVar * 0.45 : lipVar * 0.12;
     s.uAge.value = Math.min(1, 0.1 + persona.ageT * 0.95);
     s.uMicroStrength.value = 0.34 + persona.ageT * 0.16 + (persona.female ? -0.06 : 0.04);
 }

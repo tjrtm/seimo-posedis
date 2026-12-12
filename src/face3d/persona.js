@@ -73,18 +73,22 @@ function pickWeighted(rng, entries) {
 // model, measured from landmark distances (jaw/face height/brow ridge/nose
 // up, lip height down). Used to keep shape cues consistent with gender.
 const IDENTITY_DIMORPHISM = [-3.7, 0.9, -0.2, 0.9, 1.4, -0.7, -1.1, -0.3, 0.6, 0, -0.1, 0.2];
-const IDENTITY_SIGMA = [0.55, 0.62, 0.66, 0.66, 0.7, 0.7, 0.72, 0.72];
+const IDENTITY_SIGMA = [0.62, 0.72, 0.76, 0.76, 0.8, 0.8, 0.8, 0.8];
+// Modes of the head model that are purely left/right antisymmetric (measured
+// by mirroring the neutral mesh). At full weight they give lopsided eyes and
+// lids, so only a trace of natural asymmetry is kept.
+const IDENTITY_ANTISYMMETRIC = new Set([9, 20, 25, 28]);
 
 // Draws plausible adult faces: shrunken variance (tails produce caricatures),
 // a bounded overall distance from the mean face, and a sex-consistent shift
 // along the dimorphism direction.
 function constrainIdentity(raw, female, rng) {
     const id = raw.map((g, i) => {
-        const sigma = i < IDENTITY_SIGMA.length ? IDENTITY_SIGMA[i] : 0.74;
-        return Math.max(-1.9, Math.min(1.9, g * sigma));
+        const sigma = IDENTITY_ANTISYMMETRIC.has(i) ? 0.12 : (i < IDENTITY_SIGMA.length ? IDENTITY_SIGMA[i] : 0.82);
+        return Math.max(-2.0, Math.min(2.0, g * sigma));
     });
     let norm = Math.hypot(...id);
-    const maxNorm = 4.4;
+    const maxNorm = 4.9;
     if (norm > maxNorm) {
         for (let i = 0; i < id.length; i++) id[i] *= maxNorm / norm;
     }
