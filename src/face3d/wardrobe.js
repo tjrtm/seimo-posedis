@@ -346,11 +346,13 @@ function linearToCss(c) {
     return `rgb(${f(c[0])}, ${f(c[1])}, ${f(c[2])})`;
 }
 
-/** Tie silk print/weave; one tile = 6 cm of tie. */
+/**
+ * Tie silk print/weave; one tile = 6 cm of tie. Not cached (one per tie
+ * colourway would grow without bound); the wardrobe disposes it.
+ */
 function tiePatternTexture(persona) {
     const cl = persona.clothing;
-    const key = 'tie:' + cl.tiePattern + ':' + cl.tieColor.map(v => v.toFixed(3)).join(',') + ':' + cl.tieAccent.map(v => v.toFixed(3)).join(',');
-    return cached(key, () => {
+    return (() => {
         const size = 256;
         const canvas = document.createElement('canvas');
         canvas.width = canvas.height = size;
@@ -405,7 +407,7 @@ function tiePatternTexture(persona) {
         tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
         tex.anisotropy = 8;
         return tex;
-    });
+    })();
 }
 
 function tortoiseTexture() {
@@ -689,10 +691,11 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         }));
         const vDepth = top === 'blouse' ? -0.225 : -0.2;
         add(fixWinding(gridGeometry(22, 30, (u, v, p) => {
-            const y = -0.15 - u * 0.1;
+            const y = -0.16 - u * 0.09;
             const phi = (v - 0.5) * 2.4;
-            // Stay well inside the baked neck where it exists (no visible seam).
-            torso.point(y, phi, -0.0014 - 0.0065 * smoothstep(-0.182, -0.152, y), p);
+            // Starts just above the lower rim of the baked neck and tucks
+            // under it, so the neck covers the join.
+            torso.point(y, phi, -0.0014 - 0.008 * smoothstep(-0.185, -0.16, y), p);
             // Sternal notch and collarbone hint as AO.
             const x = p.x - cx;
             const notch = gauss(x / 0.012, 1) * gauss((y + 0.165) / 0.012, 1);
@@ -827,7 +830,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
             const phiTip = torso.phiForX(tipY, tipX, 0.006);
             const edgePts = [];
             const frontPts = [];
-            const rows = 14, cols = 56;
+            const rows = 22, cols = 110;           // fine enough that the jacket intersection line stays smooth
             const fallPoint = (t, v, p) => {
                 const phiBase = phi0 + (Math.PI - phi0) * v;
                 const foldY = bandTop(phiBase) + 0.0018;
@@ -886,6 +889,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
             roughness: 0.34, sheen: 0.55, sheenRoughness: 0.32, sheenTint: 0.5, normalScale: 0.18, specular: 0.65, env: 1.0
         }));
         tieMat.map = tiePatternTexture(persona);
+        disposables.push(tieMat.map);
         tieMat.color.set(0xffffff);
         tieMat.sheenColor.setRGB(...cl.tieColor.map(v => Math.min(1, v * 1.6 + 0.08)));
         const k = knot;
@@ -975,6 +979,22 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         off += 0.0014 * gauss((X - (0.09 * kx)) / 0.05, 1) * smoothstep(-0.18, -0.3, y) * front;
         off += 0.0005 * Math.sin(X * 140 - y * 70) * smoothstep(-0.25, -0.4, y) * smoothstep(0.05, 0.12, X) * front;
         off += 0.00035 * Math.sin(phi * 23 + y * 41) + 0.00025 * Math.sin(phi * 47 - y * 63);
+        // Drag folds from the armpit towards the fastened button: a few soft
+        // diagonal ridges with shallow valleys between them.
+        if (y < yA - 0.06) {
+            const ax = seamX - 0.012, ay = yA - 0.11;
+            for (let k = 0; k < 3; k++) {
+                const ang = -0.55 - k * 0.22;                 // radians below horizontal, inwards
+                const dx = Math.cos(ang), dy = Math.sin(ang);
+                const rx = X - ax, ry = y - ay;
+                const along = -(rx * dx) + ry * dy;           // distance travelled from the armpit
+                const across = rx * dy + ry * dx;
+                if (along > 0) {
+                    const env = smoothstep(0, 0.02, along) * (1 - smoothstep(0.05, 0.14 - k * 0.02, along));
+                    off += (0.0016 - k * 0.0003) * (gauss(across / 0.0055, 1) - 0.45 * gauss((Math.abs(across) - 0.009) / 0.004, 1)) * env * front;
+                }
+            }
+        }
         return off;
     };
     const tmpV = new THREE.Vector3();
@@ -1034,7 +1054,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
     if (lapels) {
         // ---- Lapels: Coons patch between roll line, gorge/notch edge and outer edge.
         for (const side of [-1, 1]) {
-            const rows = 80, cols = 26;
+            const rows = 100, cols = 40;
             const yClip = yBottom + 0.03;
             const lapelAt = (u, v, p) => {
                 const uu = u * clamp((G0.y - yClip) / (G0.y - B.y), 0, 1);
@@ -1075,7 +1095,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         // ---- Top collar: fold line hugging the shirt collar, fall onto the shoulders.
         // Its front edge runs along the gorge seam G0 -> C (shared with the lapel).
         for (const side of [-1, 1]) {
-            const rows = 18, cols = 72;
+            const rows = 30, cols = 140;
             const collarAt = (t, v, p) => {
                 const tt = t * 1.3 - 0.3;           // < 0: inner stand, > 0: visible fall
                 const phiF = lerp(phiF0, Math.PI, v);
@@ -1396,7 +1416,7 @@ export function buildGlasses(persona, head, deformUniforms) {
         color: 0xdfe6e8, roughness: 0.12, transparent: true, opacity: 0.22, envMapIntensity: 1.4, depthWrite: false
     });
     patchHeadMaterial(edgeMat, deformUniforms, { cacheKey: 'glasses-edge' });
-    const padMat = new THREE.MeshPhysicalMaterial({ color: 0xf2f0ea, roughness: 0.2, transparent: true, opacity: 0.6, clearcoat: 1 });
+    const padMat = new THREE.MeshPhysicalMaterial({ color: 0xd8cfc2, roughness: 0.25, transparent: true, opacity: 0.32, clearcoat: 1, depthWrite: false });
     patchHeadMaterial(padMat, deformUniforms, { cacheKey: 'glasses-pad' });
     disposables.push(frameMat, lensMat, edgeMat, padMat);
     const addMesh = (geom, mat, cast = true) => {

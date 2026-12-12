@@ -136,6 +136,23 @@ Visi konfigūracijos laukai dabar atidaromi per **⚙️ piktogramą** viršutin
 - Lūpų sinchronizacijos testai: `npm run test:face`. Kūrėjo stendas: `npm run dev` ir `http://localhost:5173/dev/face_lab.html` (į build neįtraukiamas).
 - *EN:* Synthetic WebGL talking head driven by the face animation engine (audio from any TTS provider, or text-only timing). Identities are generated from the speaker's name/party seed and never depict the real person. Falls back to the 2D face when WebGL2 or the assets are unavailable.
 
+**Architektūra / Architecture (`src/face3d/`)**
+
+| Failas / File | Paskirtis / Purpose |
+|---|---|
+| `register.js` | Fasadas `window.SeimasTalkingHead` (importuojamas `src/main.jsx`): tingiai įkelia rendererį, rodo įkėlimo vietos rezervavimą ir dvikalbę 2D atsarginio režimo žinutę, perduoda `setSpeaker(info, { onShown })` ir `prepareSpeaker(info)`. / Facade: lazy-loads the renderer, bilingual loading placeholder and 2D-fallback note, forwards `setSpeaker(info, { onShown })` and `prepareSpeaker(info)`. |
+| `head_renderer.js` | Scena, kamera (~85 mm, akys viršutiniame trečdalyje), kadrų ciklas, kalbėtojo keitimas. / Scene, camera (~85 mm, eyes on the upper third), frame loop, speaker changes. |
+| `head_asset.js`, `sculpt.js`, `persona.js` | Galvos tinklelis ir blendshape'ai, sintetinės tapatybės skulptūra, deterministinė persona iš vardo/partijos. / Head mesh + blendshapes, synthetic identity sculpting, deterministic persona from name/party. |
+| `skin_material.js`, `eye_mouth_materials.js`, `shader_lib.js` | Odos (ir krūtinės odos), akių, burnos medžiagos; bendras deformacijos šeiderio kodas. / Skin (incl. chest skin), eye and mouth materials; shared deform shader code. |
+| `hair.js` | Plaukų, antakių, blakstienų, barzdų gijos (`buildStaged` – etapais). / Strand grooms (`buildStaged` for staged builds). |
+| `wardrobe.js` | Liemuo, marškiniai/palaidinė, kaklaraištis, švarkas, akiniai, papuošalai (`buildWardrobeSteps` – etapais). / Torso, shirts/blouses, ties, jackets, glasses, jewellery (`buildWardrobeSteps` for staged builds). |
+| `studio.js`, `post.js`, `idle_driver.js` | Apšvietimas ir fonas (salė), transliacijos post-procesas, atsarginis judesių šaltinis be animacijos variklio. / Lights + chamber backdrop, broadcast post chain, idle motion when the engine is missing. |
+
+- **Kalbėtojo keitimas / Speaker change:** nauja tapatybė kuriama etapais per kelis kadrus (sena galva toliau animuojama), šeideriai ir buferiai „pašildomi“ ne ekrane, tada keičiama po 450 ms perėjimu. Laimi tik paskutinė užklausa; `onShown` iškviečiamas perėjimo viduryje, todėl titrai (vardas, partija, citata) keičiasi kartu su veidu. Valdiklis iš anksto paruošia kitą kalbėtoją (`prepareSpeaker`). / The new identity is built in slices across frames while the old head keeps animating, programs and buffers are warmed offscreen, then swapped under a 450 ms dissolve. Only the latest request wins; `onShown` fires at the dissolve midpoint so the lower third changes with the face. The controller pre-builds the next speaker.
+- **Ištekliai / Assets:** `public/legacy/face_assets/` (`ict_head.bin/json`, `skin_*.png`, `backdrop.jpg`, `CREDITS.md`); generatoriai `tools/face_assets/` (`build_head_mesh.py`, `build_skin_textures.py`, `build_backdrop.py`).
+- **Kūrėjo stendas / Dev harness:** `dev/face_lab.html` + `src/face3d/dev/face_lab.js` (`window.lab`: `setSpeaker`, `pose`, `speakAt`, `framing`, `stats`) – tik `npm run dev`.
+- **Testai / Tests:** `npm run test:face` (lūpų sinchronizacijos variklis / lip-sync engine).
+
 ### 🔊 Speaches lokali teksto į kalbą
 - Integruota su [speaches.ai](https://speaches.ai) TTS serveriu veikiančiu lokaliai
 - Numatytasis modelis – `speaches-ai/Kokoro-82M-v1.0-ONNX`, prieinamas ir per `tts-1` alias
@@ -173,7 +190,7 @@ Visi konfigūracijos laukai dabar atidaromi per **⚙️ piktogramą** viršutin
 │   ├── App.jsx                         # React UI (kortelės, valdikliai)
 │   ├── App.css                         # Modernus tamsus stilius
 │   ├── chatgpt_signin.jsx              # ChatGPT prisijungimas + modelių pasirinkimas
-│   ├── face3d/                         # 3D kalbanti galva (three.js), register.js – fasadas
+│   ├── face3d/                         # 3D kalbanti galva (three.js), register.js – fasadas, dev/face_lab.js
 │   └── main.jsx                        # React įkrova
 ├── public/
 │   ├── favicon.ico
@@ -184,6 +201,8 @@ Visi konfigūracijos laukai dabar atidaromi per **⚙️ piktogramą** viršutin
 │       ├── realistic_face.js           # 2D atsarginis kalbantis veidas
 │       ├── animated_face.js            # Senasis veido animacijos variantas
 │       └── face_assets/                # 3D galvos tinklelis, tekstūros, CREDITS.md
+├── dev/face_lab.html                   # 3D galvos kūrėjo stendas (tik dev serveryje)
+├── tools/face_assets/                  # Galvos tinklelio, odos tekstūrų ir fono generatoriai (Python)
 ├── server/
 │   ├── chatgpt_auth.js                 # Vietinis OAuth, tokenų atnaujinimas ir generavimas
 │   └── chatgpt_auth.test.js            # Sintetiniai stream ir užklausų testai

@@ -4028,10 +4028,12 @@ IMPORTANT: Produce 50-60 events and respond ONLY with JSON.
             if (next && next.speaker && next.speaker !== event.speaker && typeof this.animatedFace.prepareSpeaker === 'function') {
                 this.animatedFace.prepareSpeaker(this.faceInfoForEvent(next));
             }
-            // Without TTS audio, animate the mouth from the text alone.
-            if (!this.textToSpeechEnabled && !this.streamLiveFromTTS && this.isPlaying
-                && typeof this.animatedFace.speak === 'function' && event.text) {
-                this.animatedFace.speak(event.text, this.speedMultiplier || 1);
+            // Without TTS audio (disabled, or no clip for this event yet, e.g. the
+            // TTS server is unreachable), animate the mouth from the text alone;
+            // a clip that starts later takes over via syncWithAudioElement.
+            const hasClip = Boolean(this.audioAssets && this.audioAssets.get(eventIndex));
+            if (!this.textToSpeechEnabled || (!this.streamLiveFromTTS && !hasClip)) {
+                this.speakEventTextOnFace(event);
             }
         } else {
             applyStrap();
@@ -4041,6 +4043,13 @@ IMPORTANT: Produce 50-60 events and respond ONLY with JSON.
         this.addLiveUpdate(event.timestamp, event.update, eventIndex);
 
         this.playAudioForEvent(eventIndex, event);
+    }
+
+    // Text-timed lip motion for an event that has no audio (TTS off or failed).
+    speakEventTextOnFace(event) {
+        if (this.isPlaying && event && event.text && this.animatedFace && typeof this.animatedFace.speak === 'function') {
+            this.animatedFace.speak(event.text, this.speedMultiplier || 1);
+        }
     }
 
     faceInfoForEvent(event) {
@@ -4207,6 +4216,7 @@ IMPORTANT: Produce 50-60 events and respond ONLY with JSON.
                 } else {
                     this.updateTextToSpeechStatus('⚠️ Nepavyko sugeneruoti audio šiam pasisakymui. Bandome tęsti.', 'error');
                 }
+                if (generation === this.liveStreamGeneration) this.speakEventTextOnFace(event);
                 await this.waitAfterLiveAudioIssue();
             } finally {
                 this.finalizeLivePlayback(eventIndex, generation);

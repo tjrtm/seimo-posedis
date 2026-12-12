@@ -10,7 +10,7 @@
 import * as THREE from 'three';
 import { loadHeadAsset, ARKIT_NAMES, assetTargetsForArkit } from './head_asset.js';
 import { createDeformUniforms, createHeadDepthMaterial } from './shader_lib.js';
-import { createSkinMaterial, applySkinPersona } from './skin_material.js';
+import { createSkinMaterial, applySkinPersona, createChestSkinMaterial } from './skin_material.js';
 import {
     createEyeUniforms, createInnerEyeMaterial, createCorneaMaterial, createTearLineMaterial,
     createEyeOcclusionMaterial, createLashMaterial, createTeethMaterial, createMouthMaterial
@@ -158,6 +158,8 @@ export class HeadRenderer {
         const skin = createSkinMaterial(this.textures, this.deformUniforms);
         this.skinUniforms = skin.userData.skinUniforms;
         skin.userData.skinUniforms.uMouthOpen = this.mouthUniforms.uMouthOpen;
+        // Open necklines: same tone model as the head, follows applySkinPersona.
+        this.chestMaterial = createChestSkinMaterial(this.textures, null, this.skinUniforms);
         const materials = {
             skin,
             mouth: createMouthMaterial(this.deformUniforms, this.mouthUniforms),
@@ -402,7 +404,12 @@ export class HeadRenderer {
         const job = this._job;
         if (!job || (this._visible && this._inView && !this.paused && !this._contextLost && this._raf)) return;
         this._job = null;
-        this._runJob(job, Infinity);
+        this._draining = true;
+        try {
+            this._runJob(job, Infinity);
+        } finally {
+            this._draining = false;
+        }
         this._completeJob(job, false);
     }
 
@@ -494,7 +501,7 @@ export class HeadRenderer {
 
         // Clothing first: hair collides with it.
         const neck = measureNeck(built.baked, ranges.head_neck[1]);
-        const steps = buildWardrobeSteps(persona, neck, this.deformUniforms, {});
+        const steps = buildWardrobeSteps(persona, neck, this.deformUniforms, { chestMaterial: this.chestMaterial });
         let step = steps.next();
         while (!step.done) {
             yield 'wardrobe';
@@ -583,7 +590,8 @@ export class HeadRenderer {
             compiled = true;
         }
         const until = performance.now() + 3000;
-        while (!compiled && performance.now() < until) yield 'compile';
+        // (Never wait for the async compile while draining synchronously.)
+        while (!compiled && !this._draining && performance.now() < until) yield 'compile';
         for (const root of roots) {
             this._warmRender(root);
             yield 'upload';
@@ -1056,6 +1064,7 @@ export class HeadRenderer {
             this.hair.dispose();
             mats.add(this.headMesh.customDepthMaterial);
             mats.add(this._hiddenMaterial);
+            if (this.chestMaterial) mats.add(this.chestMaterial);
             mats.add(this.backdrop.material);
             mats.forEach(m => m.dispose());
             this.backdrop.geometry.dispose();
@@ -1067,7 +1076,7 @@ export class HeadRenderer {
         if (this.canvas) this.canvas.removeEventListener('webglcontextlost', this._onContextLost);
         if (this.renderer) {
             this.renderer.dispose();
-            this.renderer.forceContextLoss();
+            if (!this._contextLost) this.renderer.forceContextLoss();
         }
         if (this.canvas && this.canvas.parentNode) this.canvas.parentNode.removeChild(this.canvas);
     }
