@@ -284,7 +284,9 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     // Highlights take a fully neutral, slightly warm light colour (a cool rim
     // otherwise makes grey hair read blue in its sheen).
     float lLum = dot( directLight.color, vec3( 0.2126, 0.7152, 0.0722 ) );
-    vec3 lc = mix( directLight.color, vec3( lLum ), 0.75 );
+    // (Skin-lying grooms keep more of the light's warmth: brows and beards
+    // close to the skin tone otherwise read as a grey cast over warm skin.)
+    vec3 lc = mix( directLight.color, vec3( lLum ), 0.75 - 0.45 * smoothstep( 0.7, 1.0, uSkinOcclude ) );
     vec3 lcSpec = lLum * vec3( 1.04, 1.0, 0.92 );
     reflectedLight.directDiffuse += lc * ( diffuse + tt ) * hairOcclusion;
     reflectedLight.directSpecular += lcSpec * spec * facing * hairOcclusion * hairOcclusion;
