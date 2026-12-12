@@ -132,6 +132,7 @@ export function createSkinUniforms(textures) {
         uPhotoMix: { value: 0.5 },
         uPhotoAmt: { value: 1.0 },
         uPhotoReady: { value: 0 },
+        uPhotoYouth: { value: 0 },
         // Lowest point of the neck's front (set per speaker): chest skin
         // just below a high neck rim gets a soft contact shade.
         uNeckRimY: { value: -0.2 }
@@ -160,9 +161,14 @@ uniform sampler2D tPhotoB;
 uniform float uPhotoMix;
 uniform float uPhotoAmt;
 uniform float uPhotoReady;
+uniform float uPhotoYouth;
 // Log-ratio detail (stored 0.5 +- 0.5 for +-0.5) from the two base maps.
 vec3 skinPhotoDetail( vec2 uv ) {
     return ( mix( texture2D( tPhotoA, uv ).rgb, texture2D( tPhotoB, uv ).rgb, uPhotoMix ) - 0.5 );
+}
+// Same detail low-passed to ~3 mm (mip 3.5): blotches, mottling, lines.
+vec3 skinPhotoMid( vec2 uv ) {
+    return ( mix( textureLod( tPhotoA, uv, 3.5 ).rgb, textureLod( tPhotoB, uv, 3.5 ).rgb, uPhotoMix ) - 0.5 );
 }
 uniform float uMelanin;
 uniform float uHemoglobin;
@@ -261,8 +267,9 @@ void RE_Direct_Skin( const in IncidentLight directLight, const in vec3 geometryP
     float dotVH = saturate( dot( geometryViewDir, H ) );
     float F = 0.028 + ( 1.0 - 0.028 ) * pow( 1.0 - dotVH, 5.0 );
     float r = material.roughness;
-    // Softbox-sized lights: ~0.12 alpha widening.
-    float spec = 0.85 * skinGGX( r * 0.75, 0.03, dotNL, dotNV, dotNH ) + 0.15 * skinGGX( min( 1.0, r * 1.35 ), 0.03, dotNL, dotNV, dotNH );
+    // Softbox-sized lights: a broad sheen lobe carries more of the energy so
+    // the T-zone highlight spreads instead of forming a glossy blob.
+    float spec = 0.75 * skinGGX( r * 0.85, 0.03, dotNL, dotNV, dotNH ) + 0.25 * skinGGX( min( 1.0, r * 1.5 ), 0.03, dotNL, dotNV, dotNH );
     float specOcc = ( 1.0 - 0.7 * skinCavity ) * mix( 1.0, skinAo, 0.6 );
     // Back/rim lights cast no shadow maps: the head would hide them from
     // surfaces facing the camera, so they only graze silhouettes.
@@ -407,10 +414,28 @@ albedo *= 1.0 + ( tone * 0.1 + toneCm * ( 0.07 + 0.08 * uAge ) ) * ( 1.0 - lips 
 // skins carry stubble there) and fading out down the neck towards the chest
 // material, which has no photo layer.
 vec3 photoD = skinPhotoDetail( vUv );
+// Band split: young skin keeps the fine pore band but loses most of the
+// mid band (blotches, wrinkles of the older source skins), and its
+// darkening side is compressed so the detail reads as texture, not dirt.
+// The mid share is estimated from luminance (the mip-blurred detail over
+// the full detail, clamped to 0..1) and removed as a scaled copy of the
+// full detail, so hue is kept: no colour halos where a dark source feature
+// is lifted or where the blur leaks across island borders.
+vec3 lumWp = vec3( 0.3, 0.55, 0.15 );
+float photoL = dot( photoD, lumWp );
+float photoMidShare = clamp( dot( skinPhotoMid( vUv ), lumWp ) * photoL / max( photoL * photoL, 1e-5 ), 0.0, 1.0 );
+float skinPhotoMidLum = photoL * photoMidShare;
+vec3 photoMidV = photoD * photoMidShare;
+vec3 photoFine = photoD - photoMidV;
+photoMidV *= ( 1.0 - 0.6 * uPhotoYouth ) * ( skinPhotoMidLum < 0.0 ? 1.0 - 0.65 * uPhotoYouth : 1.0 );
+photoFine = mix( photoFine, max( photoFine, photoFine * 0.7 ), uPhotoYouth ) * ( 1.0 + 0.2 * uPhotoYouth );
+photoD = photoFine + photoMidV;
 float photoAmt = photoOn * ( 1.0 - 0.85 * smoothstep( 0.04, 0.4, maps2.r ) ) * ( 1.0 - 0.3 * lips )
     * ( 1.0 - smoothstep( -0.095, -0.14, vRest.y ) );
 albedo *= exp( photoD * photoAmt );
 float skinPhotoLum = dot( photoD, vec3( 0.3, 0.55, 0.15 ) ) * photoAmt;
+// Unsuppressed mid band drives oil/dryness patches in the roughness.
+skinPhotoMidLum *= photoOn;
 // Optional subtle lip colour (makeup) on top of the natural vermilion.
 albedo = mix( albedo, uLipColor, lips * uMakeup * 0.18 );
 
@@ -454,7 +479,8 @@ float skinPeri = maps2.b;
 
 const SKIN_ROUGHNESS = /* glsl */`
 float roughnessFactor = roughness;
-roughnessFactor = mix( roughnessFactor, roughnessFactor * 0.78, skinOil );
+// T-zone only mildly glossier; cheeks, jaw and temples matte.
+roughnessFactor = mix( roughnessFactor + 0.07, roughnessFactor * 0.9, skinOil );
 roughnessFactor = mix( roughnessFactor, mix( 0.4, 0.3, uMakeup ), skinLips * 0.85 );
 roughnessFactor = mix( roughnessFactor, 0.62, max( skinBeard * 0.5, skinScalp * 0.7 ) );
 roughnessFactor = mix( roughnessFactor, 0.28, max( mouthSocket, eyeSocket ) );
@@ -462,11 +488,12 @@ roughnessFactor = mix( roughnessFactor, 0.28, max( mouthSocket, eyeSocket ) );
 roughnessFactor += skinCavity * 0.08 * skinMicroFade + uMicroStrength * ( 0.03 + 0.1 * ( 1.0 - skinMicroFade ) );
 roughnessFactor += uAge * 0.04;
 // Patchy oil / dryness breaks the highlight up at medium distance.
-roughnessFactor *= 1.0 + toneCm * 0.35 - tone * 0.2;
+roughnessFactor *= 1.0 + toneCm * 0.5 - tone * 0.25;
 // Photo detail breaks the sheen up: darker structure (pores, lines,
-// blotches) is matte, brighter skin between them slightly glossier.
-roughnessFactor *= 1.0 - clamp( skinPhotoLum, -0.25, 0.25 ) * 1.2;
-roughnessFactor = clamp( roughnessFactor, 0.22, 0.9 );
+// blotches) is matte, brighter skin between them slightly glossier; the
+// mid band adds centimetre-scale oil/dry patches at medium distance.
+roughnessFactor *= 1.0 - clamp( skinPhotoLum, -0.25, 0.25 ) * 1.2 - clamp( skinPhotoMidLum, -0.15, 0.15 ) * 1.6;
+roughnessFactor = clamp( roughnessFactor, 0.3, 0.9 );
 `;
 
 const SKIN_NORMAL = /* glsl */`
@@ -515,9 +542,10 @@ skinMidNormal = normal;
     // Relief from the photo detail (darker = lower), forward differences.
     vec2 ptex = vec2( 1.5 / 2048.0, 1.5 / 1024.0 );
     vec3 lumW = vec3( 0.3, 0.55, 0.15 );
-    float pH0 = dot( photoD, lumW );
+    // Raw detail at the centre too (photoD is band-adjusted above).
+    float pH0 = photoL;
     vec2 photoGrad = vec2( dot( skinPhotoDetail( vUv + vec2( ptex.x, 0.0 ) ), lumW ) - pH0,
-        dot( skinPhotoDetail( vUv + vec2( 0.0, ptex.y ) ), lumW ) - pH0 ) * 2.2 * photoAmt;
+        dot( skinPhotoDetail( vUv + vec2( 0.0, ptex.y ) ), lumW ) - pH0 ) * 2.2 * photoAmt * ( 1.0 - 0.3 * uPhotoYouth );
     vec2 detail = nMacro - wrinkleGrad - photoGrad + nMeso * ( 0.18 + 0.14 * uAge ) * poreMask * ( 1.0 - skinInterior );
     vec2 xy = detail + ( nMicro + nMicro2 * 0.5 ) * microAmt;
     normal = normalize( tbn * vec3( xy, 1.0 ) );
@@ -769,7 +797,10 @@ export function applySkinPersona(s, persona) {
     // subcutaneous fat, skincare); men keep the full age term.
     s.uAge.value = Math.min(1, 0.1 + persona.ageT * (persona.female ? 0.6 : 0.95));
     s.uMicroStrength.value = 0.34 + persona.ageT * 0.16 + (persona.female ? -0.06 : 0.04);
-    // Young source skins carry about half the detail of the old ones.
-    s.uPhotoAmt.value = 1.45 - 0.35 * persona.ageT;
+    // Older faces keep the full photo gain; young ones get less, and their
+    // mid band (blotches, lines) and darkening side are suppressed in the
+    // shader via uPhotoYouth (women count as slightly younger).
+    s.uPhotoAmt.value = 0.9 + 0.25 * persona.ageT;
+    s.uPhotoYouth.value = Math.min(1, Math.max(0, 1 - persona.ageT * 1.4 + (persona.female ? 0.2 : 0)));
     applyPhotoSkin(s, persona);
 }
