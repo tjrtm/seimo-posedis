@@ -132,9 +132,9 @@ Visi konfigūracijos laukai dabar atidaromi per **⚙️ piktogramą** viršutin
 - WebGL (three.js) galva su 52 ARKit blendshape'ais, akimis, dantimis ir liežuviu; lūpų sinchronizacija valdoma `public/legacy/face_animation_engine.js` (`window.SeimasFaceAnimationEngine`) – iš TTS audio (Speaches, OpenAI ar xAI) arba vien iš teksto, kai įgarsinimas išjungtas.
 - Kiekvienam kalbėtojui deterministiškai sugeneruojama **sintetinė** išvaizda (veido forma, odos tonas, amžius, šukuosena, akiniai, barzda, apranga partijos spalvomis) – niekada nebandoma atkurti tikro žmogaus ir nenaudojamos nuotraukos.
 - Visi failai lokalūs (`public/legacy/face_assets/`, licencijos – `CREDITS.md`); jokių papildomų tinklo užklausų.
-- Jei WebGL2 nepasiekiamas ar nepavyksta įkelti failų, automatiškai naudojamas 2D `RealisticFace`, o po jo – senasis `AnimatedFace`.
+- Jei WebGL2 nepasiekiamas, nepavyksta įkelti failų ar prarandamas WebGL kontekstas, automatiškai naudojamas 2D `RealisticFace`, o po jo – senasis `AnimatedFace`.
 - Lūpų sinchronizacijos testai: `npm run test:face`. Kūrėjo stendas: `npm run dev` ir `http://localhost:5173/dev/face_lab.html` (į build neįtraukiamas).
-- *EN:* Synthetic WebGL talking head driven by the face animation engine (audio from any TTS provider, or text-only timing). Identities are generated from the speaker's name/party seed and never depict the real person. Falls back to the 2D face when WebGL2 or the assets are unavailable.
+- *EN:* Synthetic WebGL talking head driven by the face animation engine (audio from any TTS provider, or text-only timing). Identities are generated from the speaker's name/party seed and never depict the real person. Falls back to the 2D face when WebGL2 or the assets are unavailable, or the WebGL context is lost.
 
 **Architektūra / Architecture (`src/face3d/`)**
 

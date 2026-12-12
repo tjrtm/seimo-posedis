@@ -145,17 +145,30 @@ export class TorsoModel {
  * a polar radius profile (raw max + smoothed) over the neck.
  */
 export function measureNeck(baked, skinEnd) {
-    const yRef = -0.135;
     let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-    for (let i = 0; i < skinEnd; i++) {
-        const py = baked[i * 3 + 1];
-        if (Math.abs(py - yRef) > 0.006) continue;
-        const px = baked[i * 3], pz = baked[i * 3 + 2];
-        minX = Math.min(minX, px); maxX = Math.max(maxX, px);
-        minZ = Math.min(minZ, pz); maxZ = Math.max(maxZ, pz);
+    // The neck's lower rim is slanted and its height varies with identity and
+    // head scale: where the back of the neck already ends at the reference
+    // height only the front is sampled (a flat, forward-shifted ellipse), so
+    // move up until the ring is complete.
+    for (let yRef = -0.135; yRef <= -0.105; yRef += 0.005) {
+        minX = Infinity; maxX = -Infinity; minZ = Infinity; maxZ = -Infinity;
+        for (let i = 0; i < skinEnd; i++) {
+            const py = baked[i * 3 + 1];
+            if (Math.abs(py - yRef) > 0.006) continue;
+            const px = baked[i * 3], pz = baked[i * 3 + 2];
+            minX = Math.min(minX, px); maxX = Math.max(maxX, px);
+            minZ = Math.min(minZ, pz); maxZ = Math.max(maxZ, pz);
+        }
+        if (maxZ - minZ > (maxX - minX) * 0.6) break;
     }
     if (!Number.isFinite(minX)) return { cx: 0, cz: 0.0, a: 0.058, b: 0.055, y: -0.1, profile: null, smooth: null };
     const neck = { cx: (minX + maxX) / 2, cz: (minZ + maxZ) / 2, a: (maxX - minX) / 2, b: (maxZ - minZ) / 2, y: -0.1 };
+    // Lowest point of the neck's front (the chest skin must start above it).
+    neck.bottomFront = 0;
+    for (let i = 0; i < skinEnd; i++) {
+        const py = baked[i * 3 + 1];
+        if (py < neck.bottomFront && Math.abs(baked[i * 3] - neck.cx) < 0.015 && baked[i * 3 + 2] > neck.cz) neck.bottomFront = py;
+    }
     const profile = new Float32Array(PROFILE_ROWS * PROFILE_BINS);
     for (let i = 0; i < skinEnd; i++) {
         const py = baked[i * 3 + 1];
@@ -690,12 +703,16 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
             specularIntensity: 0.35, envMapIntensity: 0.55, vertexColors: true
         }));
         const vDepth = top === 'blouse' ? -0.225 : -0.2;
+        // Short necks (small heads) end above the usual start height: start
+        // higher there so no gap opens between neck rim and chest.
+        const y0 = Math.max(-0.16, Math.min(-0.145, (neck.bottomFront ?? -0.2) + 0.008));
+        const dy0 = y0 + 0.16;
         add(fixWinding(gridGeometry(22, 30, (u, v, p) => {
-            const y = -0.16 - u * 0.09;
+            const y = y0 - u * (0.09 + dy0);
             const phi = (v - 0.5) * 2.4;
             // Starts just above the lower rim of the baked neck and tucks
             // under it, so the neck covers the join.
-            torso.point(y, phi, -0.0014 - 0.008 * smoothstep(-0.185, -0.16, y), p);
+            torso.point(y, phi, -0.0014 - 0.008 * smoothstep(-0.185 + dy0, y0, y), p);
             // Sternal notch and collarbone hint as AO.
             const x = p.x - cx;
             const notch = gauss(x / 0.012, 1) * gauss((y + 0.165) / 0.012, 1);
@@ -739,7 +756,9 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
             add(fixWinding(gridGeometry(56, 48, (u, v, p) => {
                 // Columns: phi from the opening edge (or centre) to the side.
                 let phiIn, phiOut;
-                const yProbe = lerp(-0.12, yBottom, u);
+                // Same row height as `y` below (front top of the panel), so the
+                // opening edge matches vOpen(y) and the placket/blouse edges.
+                const yProbe = lerp(top === 'blouse' ? -0.125 : bandBottom(0) + 0.004, yBottom, Math.pow(u, 1.15));
                 if (side === 0) {
                     // A crew top is a closed tube (its neckline shows all round).
                     const span = top === 'crew' ? Math.PI : 1.9;

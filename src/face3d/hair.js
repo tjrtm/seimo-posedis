@@ -778,9 +778,11 @@ function makeAnchor() {
 
 // ============================================================ strand buffer
 
-// Typed-array pools per groom kind, reused across speaker rebuilds (the
-// previous speaker's geometry is disposed before the next build), so a cut
-// does not allocate and garbage-collect tens of megabytes.
+// Typed-array pools per groom kind, reused across speaker rebuilds, so a cut
+// does not allocate and garbage-collect tens of megabytes. Geometries view
+// these arrays without copying: a built groom must be uploaded to the GPU
+// (the renderer's offscreen warm-up) before the next build of the same kind
+// starts, and must not be re-uploaded from CPU data afterwards.
 const _pools = new Map();
 function pooled(kind, name, Type, length) {
     let pool = _pools.get(kind);
@@ -1458,7 +1460,9 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
         }
         if (fly && count > 2) {
             // Flyaway: lifts off the volume and wanders.
-            const amp = (isLong ? 0.012 : 0.005) * (0.4 + rng());
+            // (Scaled with length on very short crops, where a fixed lift
+            // reads as stray wires standing off the head.)
+            const amp = (isLong ? 0.012 : 0.005 * Math.min(1, opts.length / (2 * CM))) * (0.4 + rng());
             const ph = rng() * 6.28, ax = rng() - 0.5, ay = rng() * 0.6, az = rng() - 0.5;
             for (let i = 1; i < count; i++) {
                 const t = i / (count - 1);
