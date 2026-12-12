@@ -65,6 +65,7 @@ function loadPhoto(stem) {
             resolve(tex);
         }, undefined, () => {
             failed.add(stem);
+            cache.delete(stem);       // retried on a later speaker change
             console.warn('Photo skin detail unavailable, using procedural skin: ' + stem);
             resolve(null);
         });

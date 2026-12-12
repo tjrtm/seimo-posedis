@@ -239,6 +239,22 @@ def fit(V, T, tris, ttri, lm, Pi, Ni):
     return Vw
 
 
+def source_hair_mask(skins_dir):
+    """Scalp and sideburn stubble region of the shared MakeHuman layout, from
+    the local high-frequency energy of the darkest-haired skin. The face's
+    own small high-energy spots (eye slits, lips) are excluded."""
+    folder, fname = SKINS['skin_photo_m_young1']
+    lum = np.asarray(Image.open(os.path.join(skins_dir, folder, fname)).convert('L')).astype(np.float64) / 255.0
+    hp = lum - gaussian_filter(lum, 2)
+    energy = gaussian_filter(np.sqrt(gaussian_filter(hp ** 2, 8)), 20)
+    hair = B.smoothstep(0.012, 0.02, energy)
+    yy, xx = np.mgrid[0:TEX, 0:TEX]
+    for name in ('lip_mid', 'eye_a_outer', 'eye_a_inner', 'eye_b_outer', 'eye_b_inner'):
+        fx, fy = MH_TEX_FEATURES[name]
+        hair *= B.smoothstep(40.0, 70.0, np.hypot(xx - fx, yy - fy))
+    return hair
+
+
 def srgb_to_linear(c):
     return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
 
@@ -272,6 +288,9 @@ def main():
     conf *= B.smoothstep(0.08, 0.3, polyline_dist(q, lm[60:68]))
     conf *= B.smoothstep(0.15, 0.45, polyline_dist(q, lm[31:36], closed=False))
     conf *= (K[valid] == 0)
+    # The source skins carry scalp and sideburn stubble: mostly left out.
+    hair = source_hair_mask(skins_dir)
+    conf *= 1.0 - 0.85 * (hair[my[j], mx[j]] * w).sum(1)
 
     lo = pts.min(0) - 1.0
     dims = np.ceil((pts.max(0) + 1.0 - lo) / CELL).astype(int) + 1

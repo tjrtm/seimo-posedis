@@ -407,7 +407,7 @@ albedo *= 1.0 + ( tone * 0.1 + toneCm * ( 0.07 + 0.08 * uAge ) ) * ( 1.0 - lips 
 // skins carry stubble there) and fading out down the neck towards the chest
 // material, which has no photo layer.
 vec3 photoD = skinPhotoDetail( vUv );
-float photoAmt = photoOn * ( 1.0 - 0.8 * smoothstep( 0.15, 0.55, maps2.r ) ) * ( 1.0 - 0.3 * lips )
+float photoAmt = photoOn * ( 1.0 - 0.85 * smoothstep( 0.04, 0.4, maps2.r ) ) * ( 1.0 - 0.3 * lips )
     * ( 1.0 - smoothstep( -0.095, -0.14, vRest.y ) );
 albedo *= exp( photoD * photoAmt );
 float skinPhotoLum = dot( photoD, vec3( 0.3, 0.55, 0.15 ) ) * photoAmt;
@@ -769,5 +769,7 @@ export function applySkinPersona(s, persona) {
     // subcutaneous fat, skincare); men keep the full age term.
     s.uAge.value = Math.min(1, 0.1 + persona.ageT * (persona.female ? 0.6 : 0.95));
     s.uMicroStrength.value = 0.34 + persona.ageT * 0.16 + (persona.female ? -0.06 : 0.04);
+    // Young source skins carry about half the detail of the old ones.
+    s.uPhotoAmt.value = 1.45 - 0.35 * persona.ageT;
     applyPhotoSkin(s, persona);
 }
