@@ -769,7 +769,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         if (!lapels && female) {
             // Collarless blazer: soft curve from the neck side to the top button.
             const u = clamp((-0.146 - y) / (-0.146 - breakY), 0, 1);
-            return (nA + 0.022) * Math.pow(1 - u, 0.62) * (1 - 0.1 * Math.sin(u * Math.PI));
+            return (nA + 0.016) * Math.pow(1 - u, 0.5) * (1 - 0.06 * Math.sin(u * Math.PI));
         }
         const gx = (nA + 0.0) * (female ? 1.04 : 1.0);
         if (y >= gorgeY) return gx + (rollTopX - gx) * smoothstep(gorgeY, -0.128, y);
@@ -853,11 +853,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
             const notch = gauss(x / 0.012, 1) * gauss((y + 0.165) / 0.012, 1);
             const clav = gauss((y - (-0.172 - Math.abs(x) * 0.12)) / 0.006, 1) * smoothstep(0.02, 0.05, Math.abs(x));
             const neckline = smoothstep(vDepth + 0.04, vDepth, y);
-            // Where the chest emerges from under the neck rim, the neck above is
-            // in the chin's (self-)shadow: start in that shade and brighten
-            // downwards so the rim does not read as a horizontal step.
-            const rimShade = 0.36 * smoothstep(y0 - 0.04, y0 - 0.006, y);
-            return (1 - 0.25 * notch - 0.1 * clav - 0.35 * neckline) * (1 - rimShade);
+            return 1 - 0.25 * notch - 0.1 * clav - 0.35 * neckline;
         }, uv), torso), chestMat, 'chest-skin', { cast: false });
     }
 

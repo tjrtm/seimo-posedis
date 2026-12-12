@@ -314,6 +314,23 @@ class EnhancedSeimasLiveStream {
         if (this.animatedFace && typeof this.animatedFace.setLanguage === 'function') {
             this.animatedFace.setLanguage(this.sessionLanguage === 'en' ? 'en' : 'lt');
         }
+        this.applyIdleStrap();
+    }
+
+    // Lower-third texts before the first speaker (initial page or after a
+    // restart) follow the session language; a speaker's strap is left alone.
+    applyIdleStrap(kind) {
+        if (kind) this.idleStrapKind = kind;
+        if (kind === undefined && this.idleStrapKind === undefined) this.idleStrapKind = 'initial';
+        if (!this.idleStrapKind || !this.speakerName || !this.currentSpeech) return;
+        const en = this.sessionLanguage === 'en';
+        const texts = this.idleStrapKind === 'restart'
+            ? (en ? ['Waiting for the sitting to begin', 'The sitting will begin shortly']
+                : ['Laukiama posėdžio pradžios', 'Posėdis prasidės netrukus'])
+            : (en ? ['The Seimas sitting will begin shortly', 'Create a sitting with “Generuoti posėdį” or load a prepared session.']
+                : ['Seimo posėdis prasidės netrukus', 'Sukurkite posėdį pasirinkę „Generuoti posėdį“ arba įkelkite jau paruoštą sesiją.']);
+        this.speakerName.textContent = texts[0];
+        this.currentSpeech.textContent = texts[1];
     }
 
     async loadSeimasMembers() {
@@ -3750,10 +3767,9 @@ IMPORTANT: Produce 50-60 events and respond ONLY with JSON.
         `;
         
         this.speakerStrapToken = (this.speakerStrapToken || 0) + 1;   // drop pending lower-third swaps
-        this.speakerName.textContent = 'Laukiama posėdžio pradžios';
         this.speakerTitle.textContent = '';
         this.speakerParty.textContent = '';
-        this.currentSpeech.textContent = 'Posėdis prasidės netrukus';
+        this.applyIdleStrap('restart');
     }
 
     skipToNextEvent() {
@@ -3771,7 +3787,11 @@ IMPORTANT: Produce 50-60 events and respond ONLY with JSON.
                 return;
             }
 
-            const skippedIndex = Math.min(this.currentEventIndex, total - 1);
+            // While an event plays, currentEventIndex points at it; once it has
+            // finished (with or without audio) the index already names the
+            // next event, which must not be skipped as well.
+            const finished = !this.livePlaybackBusy;
+            const skippedIndex = finished ? this.currentEventIndex - 1 : Math.min(this.currentEventIndex, total - 1);
             const nextIndex = skippedIndex + 1;
 
             this.liveStreamGeneration += 1;
@@ -3999,6 +4019,7 @@ IMPORTANT: Produce 50-60 events and respond ONLY with JSON.
         const strapToken = this.speakerStrapToken = (this.speakerStrapToken || 0) + 1;
         const applyStrap = () => {
             if (strapToken !== this.speakerStrapToken) return;
+            this.idleStrapKind = null;
             this.speakerName.textContent = event.speaker;
             this.speakerTitle.textContent = event.title || '';
             this.speakerParty.textContent = event.party || '';
