@@ -59,6 +59,42 @@ def load_asset(out_dir):
     return pos, nrm, uv, part, tris, landmarks, occ_tris
 
 
+# Ear mask shared by build_fields / build_maps3 (set in main()).
+L_EAR = [None]
+
+
+def thin_tissue(pos, nrm, part, radius=1.2):
+    """Per-vertex thinness (0..1) for the ear region: a vertex is thin when an
+    opposite-facing skin surface lies within `radius` cm behind it (helix,
+    antihelix, lobe). The side of the cranium has no such surface, so it
+    stays 0 (a coordinate box would also catch the temple and mastoid)."""
+    skin = part == 0
+    x, y, z = pos[:, 0], pos[:, 1], pos[:, 2]
+    region = skin & (np.abs(x) > 5.0) & (y > -4.5) & (y < 8.5) & (z < 5.0)
+    idx = np.nonzero(skin & (np.abs(x) > 4.0))[0]
+    cells = {}
+    keys = np.floor(pos[idx] / radius).astype(np.int64)
+    for i, k in zip(idx, map(tuple, keys)):
+        cells.setdefault(k, []).append(i)
+    cells = {k: np.array(v) for k, v in cells.items()}
+    out = np.zeros(len(pos))
+    for v in np.nonzero(region)[0]:
+        kx, ky, kz = np.floor(pos[v] / radius).astype(np.int64)
+        cand = [cells.get((kx + dx, ky + dy, kz + dz)) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)]
+        cand = [c for c in cand if c is not None]
+        if not cand:
+            continue
+        c = np.concatenate(cand)
+        d = pos[c] - pos[v]
+        behind = -(d @ nrm[v])
+        opposite = (nrm[c] @ nrm[v]) < -0.25
+        ok = opposite & (behind > 0.05) & (behind < radius)
+        if ok.any():
+            dist = np.min(np.linalg.norm(d[ok], axis=1))
+            out[v] = np.clip(1.0 - dist / radius, 0.0, 1.0) ** 0.7
+    return out
+
+
 def rasterize(pos, nrm, uv, part, tris):
     """Rasterise per-vertex attributes into the atlas (position, normal, part)."""
     P = np.zeros((H, W, 3))
@@ -222,7 +258,7 @@ def build_fields(P, N, K, L):
     red += 0.35 * gauss(P, (0.0, -3.4, 11.2), 2.0)                # perioral
     red += 0.25 * gauss(P, (0.0, -7.0, 10.0), 1.6)                # chin
     red += 0.15 * gauss(P, (0.0, 8.5, 10.5), 3.0)                 # forehead
-    ears = smoothstep(6.4, 7.4, np.abs(x)) * smoothstep(7.0, 3.0, z) * smoothstep(-2.5, 0.5, y) * smoothstep(7.5, 5.0, y)
+    ears = L_EAR[0]
     red += 0.75 * ears
     red += 0.2 * smoothstep(-9.0, -13.0, y) * front               # neck
     red *= 0.75 + 0.5 * fbm3(P, 0.9, 3, 11)
@@ -577,7 +613,7 @@ def build_maps3(P, N, K, L, fields, curvature):
     frk = np.clip(frk, 0, 1) * (1 - fields['lips'])
 
     # Translucency (thin tissue): ear helix/lobe, nostril alae, eyelids, lips.
-    ears = smoothstep(6.6, 7.6, np.abs(x)) * smoothstep(6.0, 2.0, z) * smoothstep(-3.0, -0.5, y) * smoothstep(7.5, 5.0, y)
+    ears = L_EAR[0]
     thin = 0.95 * ears
     for sx in (-1, 1):
         thin += 0.55 * gauss(P, (1.55 * sx, -0.3, 11.2), 0.45)
@@ -604,6 +640,11 @@ def main():
     pos, nrm, uv, part, tris, landmarks, occ_tris = load_asset(out_dir)
     P, N, K = rasterize(pos, nrm, uv, part, tris)
     print('rasterised; valid', (K >= 0).mean())
+    # Ear (thin tissue) mask, rasterised through the normal channel.
+    thinv = thin_tissue(pos, nrm, part)
+    T, _, _ = rasterize(np.stack([thinv] * 3, axis=-1), nrm, uv, part, tris)
+    L_EAR[0] = blur(np.clip(T[..., 0], 0, 1), 2.0) * (K == 0)
+    print('ear mask; texels > 0.5:', int((L_EAR[0] > 0.5).sum()))
     f = build_fields(P, N, K, landmarks)
     for key in ('red', 'brow', 'beard', 'scalp', 'oil', 'peri'):
         f[key] = blur(f[key], 1.2)

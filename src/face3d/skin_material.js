@@ -360,6 +360,12 @@ float hbD = maps2.b * uPeri * 0.5 + 0.04 + lips * ( 0.16 - 0.06 * uMakeup ) + li
 // Periorbital hyperpigmentation (darker, brownish lids and under-eye).
 mel += maps2.b * uPeri * ( 0.12 + uMelanin * 0.3 );
 float car = uCarotene * ( 1.0 - 0.6 * lips );
+// Natural blotchiness at any age: centimetre-scale variation of blood and
+// pigment (capillary flush, faint sun marks) so skin is never a flat peach.
+float toneL = texture2D( tSkinMicro, microUv * 0.023 + 0.61 ).a - 0.5;
+float toneM = texture2D( tSkinMicro, microUv * 0.047 + 0.13 ).a - 0.5;
+hbO *= 1.0 + ( toneL * 0.7 + toneM * 0.4 ) * ( 1.0 - lips );
+mel *= 1.0 + ( toneL * 0.12 - toneM * 0.1 ) * ( 1.0 - lips );
 vec3 albedo = skinChromophores( mel, hbO, hbD, car );
 // Less dermal collagen scattering in the vermilion: darker overall.
 albedo *= ( 1.0 - 0.12 * lips ) * ( 1.0 - 0.15 * lipParting );
@@ -588,6 +594,10 @@ float spotThr = 1.0 - uSpotAmount * 0.12;
 float spot = smoothstep( spotThr, spotThr + 0.25, spotField );
 float mel = uMelanin * ( 0.886 + mott * uMottle * 0.35 ) + spot * ( 0.06 + uMelanin * 0.2 );
 float hbO = uHemoglobin * ( 0.64 + 0.193 * uRedness * 0.42 + mott2 * 0.45 + mott * 0.3 );
+float toneL = texture2D( tSkinMicro, microUv * 0.023 + 0.61 ).a - 0.5;
+float toneM = texture2D( tSkinMicro, microUv * 0.047 + 0.13 ).a - 0.5;
+hbO *= 1.0 + toneL * 0.7 + toneM * 0.4;
+mel *= 1.0 + toneL * 0.12 - toneM * 0.1;
 vec3 albedo = skinChromophores( mel, hbO, 0.04, uCarotene );
 albedo *= 1.0 - skinCavity * 0.1 * skinMicroFade;
 float tone = texture2D( tSkinMicro, microUv * 0.21 + 0.71 ).a - 0.5;
@@ -711,6 +721,6 @@ export function applySkinPersona(s, persona) {
     s.uLipStrength.value = persona.female ? 0.25 + lipVar * 0.45 : lipVar * 0.12;
     // Women: finer skin texture and lines at the same age (thicker
     // subcutaneous fat, skincare); men keep the full age term.
-    s.uAge.value = Math.min(1, 0.1 + persona.ageT * (persona.female ? 0.7 : 0.95));
+    s.uAge.value = Math.min(1, 0.1 + persona.ageT * (persona.female ? 0.6 : 0.95));
     s.uMicroStrength.value = 0.34 + persona.ageT * 0.16 + (persona.female ? -0.06 : 0.04);
 }

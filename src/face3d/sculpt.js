@@ -104,7 +104,7 @@ export function sculptIdentity(positions, normals, ranges, persona) {
             full += 0.9 * (gauss3(x, y, z, 0.052, -0.06, 0.07, 0.022) + gauss3(x, y, z, -0.052, -0.06, 0.07, 0.022));
             full += 1.3 * gauss3(x, y, z, 0, -0.095, 0.06, 0.028);
             full += 0.5 * smoothstep(-0.09, -0.13, y);
-            const push = (b.fullness - 0.4) * 0.0036 * full;
+            const push = (b.fullness - 0.45) * 0.003 * full;
             x += nx * push; y += ny * push; z += nz * push;
             // Age sag: jowls and under-chin drop a little.
             const sag = age * 0.0025 * (gauss3(x, y, z, 0.048, -0.06, 0.075, 0.02) + gauss3(x, y, z, -0.048, -0.06, 0.075, 0.02)
@@ -114,7 +114,7 @@ export function sculptIdentity(positions, normals, ranges, persona) {
             if (i < ranges.face[1]) {
                 const ageAmt = Math.max(0, (age - 0.15) / 0.85);
                 // Women keep more mid-face fat with age: gentler folds/hollows.
-                const [an, ad] = ageDisplacement(x, y, z, ageAmt * (female ? 0.6 : 1));
+                const [an, ad] = ageDisplacement(x, y, z, ageAmt * (female ? 0.45 : 1));
                 x += nx * an; y += ny * an - ad; z += nz * an;
                 if (female) {
                     // Soft malar fat pad and a little lip volume.
@@ -174,7 +174,7 @@ export function sculptIdentity(positions, normals, ranges, persona) {
         // reads long and narrow at female head scale).
         if (female) {
             const w = Math.exp(-((y + 0.025) ** 2) / (2 * 0.032 * 0.032)) * smoothstep(-0.05, 0.01, z);
-            x *= 1 + 0.04 * w;
+            x *= 1 + 0.025 * w;
         }
         // Uniform head scale around the head centre.
         const s = b.headScale;

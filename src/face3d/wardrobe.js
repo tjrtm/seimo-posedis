@@ -48,13 +48,17 @@ export class TorsoModel {
         const build = persona.build;
         const scale = build.headScale / (this.female ? 0.965 : 1);
         // Jacket shoulder half-width (padded); the body is inside that.
-        this.shoulder = (this.female ? 0.19 : 0.243) * (0.975 + build.fullness * 0.05) * scale;
+        this.shoulder = (this.female ? 0.19 : 0.228) * (0.975 + build.fullness * 0.05) * scale;
         this.bodyShoulder = this.shoulder - JACKET_OFFSET - 0.006;
         this.chest = (this.female ? 0.094 : 0.108) + build.fullness * 0.014;
-        this.slope = this.female ? 2.6 : 2.85;          // dx/dy of the shoulder line (~19 deg)
+        // dx/dy of the shoulder line (~22-24 deg nominal; the camera looks
+        // slightly down on the shoulders, which flattens it on screen).
+        this.slope = this.female ? 2.3 : 2.35;
         this.yTrap = this.female ? -0.124 : -0.142;      // neck-shoulder point (higher on women: shorter visible neck)
         this.aNeck = neck.a + 0.0015;
-        this.yAcromion = this.yTrap - (this.bodyShoulder - this.aNeck) / this.slope;
+        // The neck flares into the trapezius over the first `flare` metres of drop.
+        this.flare = 0.008;
+        this.yAcromion = this.yTrap - (this.bodyShoulder - this.aNeck) / this.slope - this.flare * 0.8;
         this.yTop = -0.09;
         this.yBottom = -0.62;
     }
@@ -62,14 +66,19 @@ export class TorsoModel {
     /** Parametric section: half width, half depth, exponent, centre z. */
     section(y) {
         const n = this.neck;
-        const lineX = this.aNeck + Math.max(0, this.yTrap - y) * this.slope;
-        const armX = this.bodyShoulder - Math.max(0, this.yAcromion - 0.04 - y) * 0.045;
-        const a = smin(lineX, armX, 0.03);
-        const depthU = smoothstep(this.yTrap + 0.005, -0.3, y);
+        // Trapezius line: leaves the neck steeply (soft flare), then slopes
+        // down to the shoulder point; the arm line below it tapers inwards
+        // (the sleeves hang slightly inside the deltoids).
+        const d = Math.max(0, this.yTrap - y);
+        const lineX = this.aNeck + (d - this.flare * (1 - Math.exp(-d / this.flare))) * this.slope;
+        const armX = this.bodyShoulder - Math.max(0, this.yAcromion - 0.025 - y) * 0.11;
+        const a = smin(lineX, armX, 0.045);
+        const depthU = smoothstep(this.yTrap + 0.005, -0.27, y);
         const bNeck = n.b + 0.0015;
-        const b = bNeck + (this.chest - bNeck) * Math.pow(depthU, 0.75);
-        const cz = n.cz + 0.012 * depthU;
-        const e = 2 + 1.25 * smoothstep(this.yTrap, this.yAcromion - 0.03, y);
+        const b = bNeck + (this.chest - bNeck) * Math.pow(depthU, 0.7);
+        const cz = n.cz + 0.015 * depthU;
+        // Rounder (less boxy) section over the shoulders and chest.
+        const e = 2 + 0.85 * smoothstep(this.yTrap, this.yAcromion - 0.03, y);
         return { a, b, cz, e };
     }
 
@@ -276,12 +285,67 @@ function dataTexture(data, size, srgb = false) {
 }
 
 /**
+ * Texture with a hand-built mip chain. Regular weave patterns alias into
+ * halftone-like dots once their period approaches a texel of the sampled mip
+ * level, so each periodic component fades out over the levels where its
+ * period drops below ~4 texels; the irregular base (noise) is box-filtered as
+ * usual. encode(h, size, level) turns a height/grey field into RGBA bytes.
+ */
+function mipTexture(size, base, comps, encode) {
+    const mipmaps = [];
+    let s = size, b = base, cs = comps.map(c => ({ period: c.period, data: c.data }));
+    for (let level = 0; ; level++) {
+        const h = new Float32Array(s * s);
+        h.set(b);
+        for (const c of cs) {
+            const texels = c.period / (1 << level);
+            const fade = smoothstep(2.5, 6, texels);
+            if (fade > 0) for (let i = 0; i < h.length; i++) h[i] += c.data[i] * fade;
+        }
+        mipmaps.push({ data: encode(h, s, level), width: s, height: s });
+        if (s === 1) break;
+        const n = s >> 1;
+        const down = src => {
+            const out = new Float32Array(n * n);
+            for (let y = 0; y < n; y++) {
+                for (let x = 0; x < n; x++) {
+                    const o = 2 * y * s + 2 * x;
+                    out[y * n + x] = (src[o] + src[o + 1] + src[o + s] + src[o + s + 1]) * 0.25;
+                }
+            }
+            return out;
+        };
+        b = down(b);
+        for (const c of cs) c.data = down(c.data);
+        s = n;
+    }
+    const tex = new THREE.DataTexture(mipmaps[0].data, size, size, THREE.RGBAFormat);
+    tex.mipmaps = mipmaps;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.generateMipmaps = false;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = 4;
+    tex.needsUpdate = true;
+    return tex;
+}
+
+/** Evaluates fn(x, y) over a size x size grid. */
+function field(size, fn) {
+    const h = new Float32Array(size * size);
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) h[y * size + x] = fn(x, y);
+    return h;
+}
+
+/**
  * Tileable fabric normal map. One tile covers TILE metres of cloth.
  *  wool  : 2/2 twill (diagonal wales) + heathered slub noise
  *  cotton: fine poplin/oxford basket weave
  *  silk  : dense woven tie silk with a faint diagonal repp
  *  knit  : jersey rib (vertical columns of loops)
  *  satin : very fine, mostly smooth with soft drape noise
+ * Periodic components are listed separately (period in texels) so the mip
+ * chain can fade them before they alias.
  */
 const FABRIC_TILE = { wool: 0.03, cotton: 0.012, silk: 0.02, knit: 0.02, satin: 0.03 };
 
@@ -289,35 +353,31 @@ function fabricNormalTexture(kind) {
     return cached('n:' + kind, () => {
         const size = 512;
         const noise = makeNoise(kind.length * 977 + 13);
-        const h = new Float32Array(size * size);
-        for (let y = 0; y < size; y++) {
-            for (let x = 0; x < size; x++) {
-                let v = 0;
-                if (kind === 'wool') {
-                    const d = ((x + y) % 32) / 32;                 // 16 wales per tile (fine twill)
-                    v = Math.sin(d * Math.PI * 2) * 0.12;
-                    v += (noise(x / 8, y / 8, 64) - 0.5) * 0.35;      // yarn slub
-                    v += (noise(x / 32, y / 32, 16) - 0.5) * 0.45;
-                    v += (noise(x / 64, y / 64, 8) - 0.5) * 0.35;
-                } else if (kind === 'cotton') {
-                    const cell = ((x >> 3) + (y >> 3)) & 1;
-                    v = (cell ? Math.sin(x * Math.PI / 4) : Math.sin(y * Math.PI / 4)) * 0.4;
-                    v += (noise(x / 16, y / 16, 32) - 0.5) * 0.3;
-                } else if (kind === 'silk') {
-                    v = Math.sin((x - y) * Math.PI * 2 / 24) * 0.25 + Math.sin(y * Math.PI * 2 / 4) * 0.12;
-                    v += (noise(x / 16, y / 16, 32) - 0.5) * 0.15;
-                } else if (kind === 'knit') {
-                    const col = (x % 16) / 16;
-                    const row = (y % 12) / 12;
-                    v = Math.cos((col - 0.5) * Math.PI * 2) * 0.5 * (0.7 + 0.3 * Math.sin(row * Math.PI * 2 + (x % 32 < 16 ? 0 : Math.PI)));
-                    v += (noise(x / 8, y / 8, 64) - 0.5) * 0.2;
-                } else {
-                    v = (noise(x / 64, y / 64, 8) - 0.5) * 0.4 + Math.sin(y * Math.PI * 2 / 6) * 0.04;
-                }
-                h[y * size + x] = v;
-            }
+        let base, comps;
+        if (kind === 'wool') {
+            base = field(size, (x, y) => (noise(x / 8, y / 8, 64) - 0.5) * 0.35       // yarn slub
+                + (noise(x / 32, y / 32, 16) - 0.5) * 0.45 + (noise(x / 64, y / 64, 8) - 0.5) * 0.35);
+            comps = [{ period: 32, data: field(size, (x, y) => Math.sin(((x + y) % 32) / 32 * Math.PI * 2) * 0.12) }];   // 16 wales per tile
+        } else if (kind === 'cotton') {
+            base = field(size, (x, y) => (noise(x / 16, y / 16, 32) - 0.5) * 0.3);
+            comps = [{ period: 8, data: field(size, (x, y) => ((((x >> 3) + (y >> 3)) & 1) ? Math.sin(x * Math.PI / 4) : Math.sin(y * Math.PI / 4)) * 0.4) }];
+        } else if (kind === 'silk') {
+            base = field(size, (x, y) => (noise(x / 16, y / 16, 32) - 0.5) * 0.15);
+            comps = [
+                { period: 24, data: field(size, (x, y) => Math.sin((x - y) * Math.PI * 2 / 24) * 0.25) },
+                { period: 4, data: field(size, (x, y) => Math.sin(y * Math.PI * 2 / 4) * 0.12) }
+            ];
+        } else if (kind === 'knit') {
+            base = field(size, (x, y) => (noise(x / 8, y / 8, 64) - 0.5) * 0.2);
+            comps = [{ period: 16, data: field(size, (x, y) => Math.cos(((x % 16) / 16 - 0.5) * Math.PI * 2) * 0.5
+                * (0.7 + 0.3 * Math.sin(((y % 12) / 12) * Math.PI * 2 + (x % 32 < 16 ? 0 : Math.PI)))) }];
+        } else {
+            base = field(size, (x, y) => (noise(x / 64, y / 64, 8) - 0.5) * 0.4);
+            comps = [{ period: 6, data: field(size, (x, y) => Math.sin(y * Math.PI * 2 / 6) * 0.04) }];
         }
-        return dataTexture(heightToNormal(h, size, kind === 'satin' ? 1.2 : 2.2), size);
+        const strength = kind === 'satin' ? 1.2 : 2.2;
+        // Height differences per texel double with each level: keep slopes.
+        return mipTexture(size, base, comps, (h, s, level) => heightToNormal(h, s, strength / (1 << level)));
     });
 }
 
@@ -326,31 +386,38 @@ function fabricAlbedoTexture(kind, pattern) {
     return cached('a:' + kind + ':' + pattern, () => {
         const size = 512;
         const noise = makeNoise(kind.length * 31 + pattern.length * 7 + 5);
-        const data = new Uint8Array(size * size * 4);
-        for (let y = 0; y < size; y++) {
-            for (let x = 0; x < size; x++) {
-                let v = 0.9;
-                if (kind === 'wool') {
-                    v += (noise(x / 4, y / 4, 128) - 0.5) * 0.07 + (noise(x / 32, y / 32, 16) - 0.5) * 0.05;
-                    v += (((x + y) % 16) < 8 ? 0.012 : -0.012);
-                    if (pattern === 'chalk') v += 0.1 * smoothstep(5, 1, Math.abs((x % 256) - 128));   // 1 stripe / 1.5 cm
-                    if (pattern === 'pin') v += 0.1 * smoothstep(2.5, 0.5, Math.abs((x % 128) - 64));
-                    if (pattern === 'check') v += 0.05 * smoothstep(3, 0.5, Math.abs((x % 256) - 128)) + 0.05 * smoothstep(3, 0.5, Math.abs((y % 256) - 128));
-                } else if (kind === 'cotton') {
-                    v = 0.93 + (noise(x / 4, y / 4, 128) - 0.5) * 0.04;
-                    if (pattern === 'stripe') v -= 0.16 * smoothstep(12, 9, Math.abs((x % 128) - 64));       // bengal stripe
-                    if (pattern === 'fine') v -= 0.08 * smoothstep(4.5, 2.5, Math.abs((x % 32) - 16));
-                } else if (kind === 'knit') {
-                    v = 0.9 + (noise(x / 8, y / 8, 64) - 0.5) * 0.06 + 0.03 * Math.cos(((x % 16) / 16 - 0.5) * Math.PI * 2);
-                } else {
-                    v = 0.92 + (noise(x / 16, y / 16, 32) - 0.5) * 0.03;
-                }
-                const c = clamp(Math.round(v * 255), 0, 255);
-                const o = (y * size + x) * 4;
-                data[o] = c; data[o + 1] = c; data[o + 2] = c; data[o + 3] = 255;
-            }
+        let base, comps = [];
+        if (kind === 'wool') {
+            base = field(size, (x, y) => 0.9 + (noise(x / 4, y / 4, 128) - 0.5) * 0.07 + (noise(x / 32, y / 32, 16) - 0.5) * 0.05);
+            comps.push({ period: 16, data: field(size, (x, y) => 0.012 * Math.sin(((x + y) % 16) / 16 * Math.PI * 2)) });
+            if (pattern === 'chalk') comps.push({ period: 256, data: field(size, x => 0.1 * smoothstep(5, 1, Math.abs((x % 256) - 128))) });   // 1 stripe / 1.5 cm
+            if (pattern === 'pin') comps.push({ period: 128, data: field(size, x => 0.1 * smoothstep(2.5, 0.5, Math.abs((x % 128) - 64))) });
+            if (pattern === 'check') comps.push({ period: 256, data: field(size, (x, y) => 0.05 * smoothstep(3, 0.5, Math.abs((x % 256) - 128)) + 0.05 * smoothstep(3, 0.5, Math.abs((y % 256) - 128))) });
+        } else if (kind === 'cotton') {
+            base = field(size, (x, y) => 0.93 + (noise(x / 4, y / 4, 128) - 0.5) * 0.04);
+            if (pattern === 'stripe') comps.push({ period: 128, data: field(size, x => -0.16 * smoothstep(12, 9, Math.abs((x % 128) - 64))) });       // bengal stripe
+            if (pattern === 'fine') comps.push({ period: 32, data: field(size, x => -0.08 * smoothstep(4.5, 2.5, Math.abs((x % 32) - 16))) });
+        } else if (kind === 'knit') {
+            base = field(size, (x, y) => 0.9 + (noise(x / 8, y / 8, 64) - 0.5) * 0.06);
+            comps.push({ period: 16, data: field(size, x => 0.03 * Math.cos(((x % 16) / 16 - 0.5) * Math.PI * 2)) });
+        } else {
+            base = field(size, (x, y) => 0.92 + (noise(x / 16, y / 16, 32) - 0.5) * 0.03);
         }
-        return dataTexture(data, size, false);
+        // A faded stripe keeps its mean (so the cloth tone does not shift with distance).
+        for (const c of comps) {
+            let m = 0;
+            for (let i = 0; i < c.data.length; i++) m += c.data[i];
+            m /= c.data.length;
+            for (let i = 0; i < c.data.length; i++) { c.data[i] -= m; base[i] += m; }
+        }
+        return mipTexture(size, base, comps, (h, s) => {
+            const data = new Uint8Array(s * s * 4);
+            for (let i = 0; i < s * s; i++) {
+                const c = clamp(Math.round(h[i] * 255), 0, 255);
+                data[i * 4] = c; data[i * 4 + 1] = c; data[i * 4 + 2] = c; data[i * 4 + 3] = 255;
+            }
+            return data;
+        });
     });
 }
 
@@ -532,6 +599,57 @@ function fixWinding(geometry, torso) {
     return geometry;
 }
 
+// Cloth shadows. The stock PCF filter takes 5 rotated taps; with the key
+// light's wide radius that shows as a halftone-like per-pixel dither on lit
+// cloth, worst on white shirts and light suits. Garments use 16 Vogel-disk
+// taps (as the skin does) plus a slope-scaled bias so the wide kernel does
+// not self-shadow surfaces lit at a grazing angle.
+const CLOTH_SHADOW_SEARCH = 'directLight.color *= ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;';
+const CLOTH_SHADOW_REPLACE = 'directLight.color *= ( directLight.visible && receiveShadow ) ? CLOTH_GET_SHADOW( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias - clothSlopeBias( geometryNormal, directLight.direction, directionalLightShadow.shadowRadius / directionalLightShadow.shadowMapSize.x ), directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;';
+const CLOTH_SHADOW_PARS = /* glsl */`
+#include <shadowmap_pars_fragment>
+// Depth offset (shadow-map depth units) covering the filter radius on a
+// surface tilted away from the light; the key light's shadow camera spans
+// ~0.6 m across and 2.4 m in depth.
+float clothSlopeBias( vec3 n, vec3 l, float radiusUv ) {
+    float ndl = clamp( abs( dot( n, l ) ), 0.25, 1.0 );
+    return radiusUv * 0.6 / 2.4 * sqrt( 1.0 - ndl * ndl ) / ndl;
+}
+#if defined( USE_SHADOWMAP ) && defined( SHADOWMAP_TYPE_PCF )
+float clothShadow( sampler2DShadow shadowMap, vec2 shadowMapSize, float shadowIntensity, float shadowBias, float shadowRadius, vec4 shadowCoord ) {
+    shadowCoord.xyz /= shadowCoord.w;
+    #ifdef USE_REVERSED_DEPTH_BUFFER
+        shadowCoord.z -= shadowBias;
+    #else
+        shadowCoord.z += shadowBias;
+    #endif
+    if ( shadowCoord.x < 0.0 || shadowCoord.x > 1.0 || shadowCoord.y < 0.0 || shadowCoord.y > 1.0 || shadowCoord.z > 1.0 ) return 1.0;
+    vec2 radius = shadowRadius / shadowMapSize;
+    float phi = interleavedGradientNoise( gl_FragCoord.xy ) * PI2;
+    float shadow = 0.0;
+    for ( int k = 0; k < 16; k ++ ) {
+        shadow += texture( shadowMap, vec3( shadowCoord.xy + vogelDiskSample( k, 16, phi ) * radius, shadowCoord.z ) );
+    }
+    return mix( 1.0, shadow / 16.0, shadowIntensity );
+}
+#define CLOTH_GET_SHADOW clothShadow
+#else
+#define CLOTH_GET_SHADOW getShadow
+#endif
+`;
+
+function clothShadows(material) {
+    const chunk = THREE.ShaderChunk.lights_fragment_begin;
+    if (!chunk.includes(CLOTH_SHADOW_SEARCH)) return material;
+    material.onBeforeCompile = shader => {
+        shader.fragmentShader = shader.fragmentShader
+            .replace('#include <shadowmap_pars_fragment>', CLOTH_SHADOW_PARS)
+            .replace('#include <lights_fragment_begin>', chunk.replace(CLOTH_SHADOW_SEARCH, CLOTH_SHADOW_REPLACE));
+    };
+    material.customProgramCacheKey = () => 'cloth-shadow';
+    return material;
+}
+
 function fabricMaterial(color, kind, opts = {}) {
     const linear = new THREE.Color(color[0], color[1], color[2]);
     // Albedo map averages ~0.9: compensate so the requested colour is the mean.
@@ -553,7 +671,7 @@ function fabricMaterial(color, kind, opts = {}) {
     m.normalScale = new THREE.Vector2(ns, ns);
     m.map = fabricAlbedoTexture(kind, opts.pattern || 'plain');
     m.userData.tile = FABRIC_TILE[kind];
-    return m;
+    return clothShadows(m);
 }
 
 const cylUv = torso => p => {
@@ -585,6 +703,13 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
     const cl = persona.clothing;
     const female = persona.female;
     const rng = mulberry32(persona.seed ^ 0x51ab);
+    // Separate stream for small asymmetries (keeps the main draws stable).
+    const rngA = mulberry32(persona.seed ^ 0x7e11);
+    const asym = {
+        knotShift: (rngA() - 0.5) * 0.005,                  // tie slightly off centre
+        roll: [1 + (rngA() - 0.5) * 0.4, 1 + (rngA() - 0.5) * 0.4],   // lapel roll per side
+        folds: [0, 1].map(() => ({ x: 0.07 + rngA() * 0.03, ang: 1.05 + rngA() * 0.3, amp: 0.0011 + rngA() * 0.0008 }))
+    };
     const disposables = [];
     const uv = cylUv(torso);
     const add = (geometry, material, name, opts = {}) => {
@@ -598,6 +723,15 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         return mesh;
     };
     const ownMaterial = m => { disposables.push(m); return m; };
+    // Multiply-blended material for soft contact shadows laid over garments.
+    let shadeMat = null;
+    const collarShadeMaterial = () => shadeMat || (shadeMat = ownMaterial(new THREE.MeshBasicMaterial({
+        vertexColors: true, transparent: true, depthWrite: false,
+        blending: THREE.CustomBlending, blendEquation: THREE.AddEquation,
+        blendSrc: THREE.DstColorFactor, blendDst: THREE.ZeroFactor,
+        polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+        side: THREE.DoubleSide
+    })));
 
     const cx = neck.cx;
     const yBottom = torso.yBottom;
@@ -676,7 +810,8 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         h: 0.043 + rng() * 0.006,
         wTop: 0.0235 + rng() * 0.003,
         wBot: 0.012,
-        lean: (rng() - 0.5) * 0.004
+        lean: (rng() - 0.5) * 0.004,
+        shift: asym.knotShift
     } : null;
     const frontZ = y => torso.point(y, 0, 0, new THREE.Vector3()).z;
     const bandFrontZ = y => neck.cz + bandR(y, 0, 0.001);
@@ -687,7 +822,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         const u = (knot.top - y) / knot.h;
         if (u < 0 || u > 1) return -Infinity;
         const hw = lerp(knot.wTop, knot.wBot, Math.pow(u, 0.9));
-        const w = (x - knot.lean * u) / hw;
+        const w = (x - knot.shift - knot.lean * u) / hw;
         if (Math.abs(w) >= 1) return -Infinity;
         return knotBaseZ(y) + knotDepth(u, w);
     };
@@ -718,7 +853,11 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
             const notch = gauss(x / 0.012, 1) * gauss((y + 0.165) / 0.012, 1);
             const clav = gauss((y - (-0.172 - Math.abs(x) * 0.12)) / 0.006, 1) * smoothstep(0.02, 0.05, Math.abs(x));
             const neckline = smoothstep(vDepth + 0.04, vDepth, y);
-            return 1 - 0.25 * notch - 0.1 * clav - 0.35 * neckline;
+            // Where the chest emerges from under the neck rim, the neck above is
+            // in the chin's (self-)shadow: start in that shade and brighten
+            // downwards so the rim does not read as a horizontal step.
+            const rimShade = 0.36 * smoothstep(y0 - 0.04, y0 - 0.006, y);
+            return (1 - 0.25 * notch - 0.1 * clav - 0.35 * neckline) * (1 - rimShade);
         }, uv), torso), chestMat, 'chest-skin', { cast: false });
     }
 
@@ -737,7 +876,9 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
     const shirtTile = shirtMat.userData.tile;
     // Open fronts (V of an open shirt or blouse): half-width of the opening.
     const vOpen = y => {
-        if (openShirt) return 0.025 * smoothstep(-0.2, -0.15, y) + 0.004;
+        // Open placket: the fronts part from the collar down to the first
+        // fastened button (~-0.225), slightly convex like real cloth.
+        if (openShirt) return 0.031 * Math.pow(smoothstep(-0.226, -0.148, y), 0.8) + 0.004;
         if (top === 'blouse') return (nA + 0.006) * smoothstep(-0.228, -0.125, y);
         return 0;
     };
@@ -764,7 +905,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
                     const span = top === 'crew' ? Math.PI : 1.9;
                     phiIn = -span; phiOut = span;
                 } else {
-                    phiIn = torso.phiForX(yProbe, vOpen(yProbe), 0.002) - (yProbe < -0.215 ? 0.08 : 0);
+                    phiIn = torso.phiForX(yProbe, vOpen(yProbe), 0.002) - (yProbe < -0.222 ? 0.08 : 0);
                     phiOut = 1.9;
                 }
                 const phi0 = lerp(phiIn, phiOut, v);
@@ -789,7 +930,9 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
                     const tw = tieHalfWidth(y);
                     ao *= 1 - 0.4 * Math.exp(-Math.max(0, X - tw) / 0.006);
                 }
-                if (side !== 0) ao *= 1 - 0.3 * Math.exp(-Math.max(0, X - vOpen(y)) / 0.004);
+                // Shade along the opening edge, fading out below the V (only the
+                // faint placket fold remains on the closed front).
+                if (side !== 0) ao *= 1 - (0.08 + 0.22 * smoothstep(-0.236, -0.212, y)) * Math.exp(-Math.max(0, X - vOpen(y)) / 0.004);
                 return ao * (1 - 0.15 * smoothstep(0.08, 0.16, x));
             }, uv, shirtTile), torso), shirtMat, 'shirt');
         }
@@ -807,11 +950,11 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
             for (const side of [-1, 1]) {
                 const pts = [];
                 for (let i = 0; i <= 40; i++) {
-                    const y = lerp(bandBottom(0.42) + 0.002, -0.215, i / 40);
+                    const y = lerp(bandBottom(0.42) + 0.002, -0.222, i / 40);
                     const phi = side * torso.phiForX(y, vOpen(y), 0.002);
                     pts.push(torso.point(y, phi, 0.0042, new THREE.Vector3()));
                 }
-                add(edgeStrip(pts, torso, 0.0032, 0.82, 0.5), shirtMat, 'placket-edge');
+                add(edgeStrip(pts, torso, 0.0026, 0.86, 0.6), shirtMat, 'placket-edge');
             }
         }
         if (top === 'blouse') {
@@ -843,8 +986,9 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         }, uv, shirtTile), torso), shirtMat, 'collar-band');
         // Top button of the band (open shirts show it, closed ones hide it under the knot).
         const phi0 = openShirt ? 0.4 : 0.13;
-        const tipX = openShirt ? 0.08 * kx : 0.053 * kx;
-        const tipY = openShirt ? -0.194 : -0.19;
+        // Semi-spread points (~7 cm long) for ties; open collars lie wider.
+        const tipX = openShirt ? 0.074 * kx : 0.046 * kx;
+        const tipY = openShirt ? -0.19 : -0.183;
         for (const side of [-1, 1]) {
             const phiTip = torso.phiForX(tipY, tipX, 0.006);
             const edgePts = [];
@@ -852,9 +996,12 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
             const rows = 22, cols = 110;           // fine enough that the jacket intersection line stays smooth
             const fallPoint = (t, v, p) => {
                 const phiBase = phi0 + (Math.PI - phi0) * v;
-                const foldY = bandTop(phiBase) + 0.0018;
+                // A sliver of the band shows above the fall at the sides and back.
+                const foldY = bandTop(phiBase) + 0.0018 - 0.0042 * smoothstep(0.12, 0.45, v);
                 const dropFront = foldY - tipY;
-                const drop = lerp(dropFront, foldY - bandBottom(phiBase) + 0.004, smoothstep(0, 0.4, v));
+                // Outer edge runs nearly straight from the point up towards the
+                // shoulder (no rounded lobe beside the jacket gorge).
+                const drop = lerp(dropFront, foldY - bandBottom(phiBase) + 0.004, Math.pow(clamp(v / 0.42, 0, 1), 0.85));
                 const shear = (phiTip - phi0) * (1 - smoothstep(0, 0.38, v));
                 const y = foldY - t * drop;
                 const phi = (phiBase + t * shear) * side;
@@ -879,6 +1026,33 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
             for (let i = 0; i <= rows; i++) { const q = new THREE.Vector3(); fallPoint(i / rows, 0, q); frontPts.push(q); }
             add(edgeStrip(edgePts.slice(0, Math.round(cols * 0.6)), torso, 0.0028, 0.9, 0.5), shirtMat, 'collar-edge');
             add(edgeStrip(frontPts, torso, 0.0028, 0.9, 0.72), shirtMat, 'collar-front-edge');
+            // Soft shadow under the leaf's outer edge (on the shirt front or
+            // the tie): a multiply-blended band just below the edge.
+            const shadowPts = edgePts.slice(0, Math.round(cols * 0.42));
+            const n = shadowPts.length - 1;
+            const shade = gridGeometry(4, n, (u, v, p) => {
+                // Offset away from the leaf, perpendicular to its edge.
+                const j = Math.round(v * n);
+                const q = shadowPts[j];
+                const q0 = shadowPts[Math.max(0, j - 1)], q1 = shadowPts[Math.min(n, j + 1)];
+                const ex = q1.x - q0.x, ey = q1.y - q0.y, el = Math.hypot(ex, ey) || 1;
+                const nx = side * ey / el, ny = -side * ex / el;
+                const d = 0.0012 + u * 0.0075;
+                const y = q.y + ny * d;
+                const x = q.x - cx + nx * d;
+                const phi = Math.sign(x) * torso.phiForX(y, Math.abs(x), 0.0032);
+                torso.point(y, phi, 0.0032, p);
+                const kz = knotZ(p.x - cx, p.y);
+                if (kz + 0.001 > p.z) p.z = kz + 0.001;
+                if (tie) {
+                    // Over the blade.
+                    const bz = frontZ(y) + 0.0032 + 0.011 * Math.exp(-(knot.top - knot.h + 0.005 - y) / 0.05) + 0.0035;
+                    if (Math.abs(p.x - cx - knot.lean - knot.shift) < tieHalfWidth(y) && bz > p.z) p.z = bz;
+                }
+                const ends = smoothstep(0, 0.12, v) * smoothstep(1, 0.75, v);
+                return 1 - 0.3 * Math.pow(1 - u, 1.6) * ends;
+            }, () => [0, 0]);
+            add(shade, collarShadeMaterial(), 'collar-shadow', { cast: false, renderOrder: 2 });
         }
         if (openShirt) {
             // Placket buttons.
@@ -918,7 +1092,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
             const w = (v - 0.5) * 2;
             const hw = lerp(k.wTop, k.wBot, Math.pow(u, 0.9));
             const y = k.top - u * k.h;
-            const x = w * hw + k.lean * u;
+            const x = w * hw + k.lean * u + k.shift;
             let z = knotBaseZ(y) + knotDepth(u, w);
             // Diagonal crease where the front band wraps over itself.
             const crease = w - (0.55 - 1.1 * u);
@@ -936,7 +1110,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
             const hw = tieHalfWidth(y);
             const w = (v - 0.5) * 2;
             const aw = Math.abs(w);
-            const xc = k.lean + sway * smoothstep(0.02, 0.3, dist);
+            const xc = k.lean + k.shift + sway * smoothstep(0.02, 0.3, dist);
             let z = frontZ(y) + 0.0032 + 0.011 * Math.exp(-dist / 0.05);
             z = Math.max(z, knotBaseZ(Math.min(y, k.top)) + 0.004 * Math.exp(-dist / 0.02));
             z += 0.0028 * (1 - w * w);
@@ -967,8 +1141,10 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
     const phiC = torso.phiForX(C.y, C.x, JACKET_OFFSET);
     const phiF0 = torso.phiForX(gorgeY, rollX(gorgeY), JACKET_OFFSET);
     const collarDrop = top === 'shirt' ? 0 : 0.012;
-    const collarFoldBack = band.bt - 0.021 - collarDrop;
-    const collarFoldSide = lerp(band.ft, band.bt, 0.64) - 0.015 - collarDrop;
+    // Fold line well below the shirt collar's top edge: the jacket collar
+    // lies on the shoulders instead of standing up beside the neck.
+    const collarFoldBack = band.bt - 0.03 - collarDrop;
+    const collarFoldSide = lerp(band.ft, band.bt, 0.64) - 0.023 - collarDrop;
     const collarOuterSide = torso.yTrap - 0.011;
     const collarOuterY = v => v < 0.3 ? lerp(C.y, collarOuterSide, smoothstep(0, 0.3, v)) : lerp(collarOuterSide, collarFoldBack - 0.041, smoothstep(0.3, 1, v));
     const collarFoldY = v => v < 0.22 ? lerp(gorgeY, collarFoldSide, smoothstep(0, 0.22, v)) : lerp(collarFoldSide, collarFoldBack, smoothstep(0.22, 1, v));
@@ -981,8 +1157,8 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         const front = Math.max(0, Math.cos(phi));
         let off = JACKET_OFFSET;
         // Padded, slightly roped shoulder: square corner over the sleeve head.
-        off += 0.0045 * smoothstep(0.7, 1, sp) * gauss((y - (yA - 0.015)) / 0.045, 1);
-        off += 0.0055 * smoothstep(0.88, 1, sp) * gauss((y - (yA + 0.002)) / 0.022, 1);
+        off += 0.0035 * smoothstep(0.7, 1, sp) * gauss((y - (yA - 0.015)) / 0.045, 1);
+        off += 0.003 * smoothstep(0.88, 1, sp) * gauss((y - (yA + 0.002)) / 0.026, 1);
         const pt = torso.point(y, phi, 0, tmpV);
         const X = Math.abs(pt.x - cx);
         // Armhole seam runs down from the shoulder point, curving inwards.
@@ -998,6 +1174,20 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         off += 0.0014 * gauss((X - (0.09 * kx)) / 0.05, 1) * smoothstep(-0.18, -0.3, y) * front;
         off += 0.0005 * Math.sin(X * 140 - y * 70) * smoothstep(-0.25, -0.4, y) * smoothstep(0.05, 0.12, X) * front;
         off += 0.00035 * Math.sin(phi * 23 + y * 41) + 0.00025 * Math.sin(phi * 47 - y * 63);
+        // One broad, soft fold per side running from the shoulder down over
+        // the chest (seeded position/angle/depth, so the sides differ).
+        {
+            const f = asym.folds[Math.sin(phi) >= 0 ? 1 : 0];
+            const fx = f.x * kx, fy = torso.yTrap - 0.015 - Math.max(0, fx - torso.aNeck) / torso.slope;
+            const dx = -Math.cos(f.ang), dy = -Math.sin(f.ang);    // down and slightly inwards
+            const rx = X - fx, ry = y - fy;
+            const along = rx * dx + ry * dy;
+            const across = rx * dy - ry * dx;
+            if (along > 0) {
+                const env = smoothstep(0, 0.03, along) * (1 - smoothstep(0.1, 0.2, along));
+                off += f.amp * (gauss(across / 0.013, 1) - 0.35 * gauss((Math.abs(across) - 0.022) / 0.009, 1)) * env * front;
+            }
+        }
         // Drag folds from the armpit towards the fastened button: a few soft
         // diagonal ridges with shallow valleys between them.
         if (y < yA - 0.06) {
@@ -1044,7 +1234,9 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
                 const edge = edgeAt(y);
                 phi = edge + v * (Math.PI * 2 - 2 * edge);
                 const vv = phiToV(Math.abs(Math.atan2(Math.sin(phi), Math.cos(phi))), phiF0);
-                const topY = lapels ? collarFoldY(vv) - 0.001 : collarlessTop(phi);
+                // Under the collar the body stops below the fold (it must not
+                // peek out where the collar hugs the shirt collar).
+                const topY = lapels ? collarFoldY(vv) - 0.001 - 0.014 * smoothstep(0.02, 0.14, vv) : collarlessTop(phi);
                 y = lerp(Math.min(topY, -0.105), yBottom, u);
             }
             jacketPoint(y, phi, 0, p);
@@ -1086,7 +1278,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
                 const phi = side * torso.phiForX(y, Math.max(0.0005, xx), JACKET_OFFSET);
                 const topFade = 1 - smoothstep(-0.2, -0.38, y);
                 let extra = 0.0034;
-                extra += 0.0042 * (1 - smoothstep(0, 0.32, v)) * (0.45 + 0.55 * topFade);
+                extra += 0.0042 * asym.roll[side > 0 ? 1 : 0] * (1 - smoothstep(0, 0.32, v)) * (0.45 + 0.55 * topFade);
                 if (v < 0.05) extra -= 0.007 * Math.pow(1 - v / 0.05, 2);
                 extra += 0.0012 * Math.sin(Math.PI * v);
                 jacketPoint(y, phi, extra, p);
@@ -1142,6 +1334,14 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
                     phi *= side;
                     const off = jacketOffset(y, phi) + 0.0038 + 0.0035 * Math.sin(Math.PI * Math.min(1, tt * 1.15));
                     r = Math.max(torso.radius(y, phi) + off + 0.0012 * (1 - smoothstep(0, 0.16, v)), bandR(y, phi, 0.0068 + 0.002 * (1 - tt)));
+                    // Away from the gorge the fold hugs the shirt collar and the
+                    // fall then lies down onto the shoulders; a fold standing off
+                    // the neck shows as dark wings beside it from the front.
+                    const wHug = smoothstep(0.08, 0.25, v) * (1 - smoothstep(0.05, 0.6, tt));
+                    if (wHug > 0) {
+                        const hug = Math.max(bandR(y, phi, 0.0062), torso.radius(y, phi) + 0.0085);
+                        r = lerp(r, Math.min(r, hug), wHug);
+                    }
                 }
                 const sec = torso.section(y);
                 const czz = y > -0.13 ? lerp(neck.cz, sec.cz, smoothstep(-0.11, -0.13, y)) : sec.cz;

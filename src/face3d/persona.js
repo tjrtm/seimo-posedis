@@ -158,13 +158,16 @@ const HAIR_COLORS = [
     ['#2a1d14', 3], ['#3b2a1c', 4], ['#4f3a2b', 4], ['#65503d', 3], ['#7f6a52', 2], ['#97815f', 1.5], ['#ab9776', 1], ['#5a2f1d', 0.6], ['#151210', 1]
 ];
 const EYE_COLORS = [
-    // [inner (near pupil), outer] sRGB
-    [['#8a6a3a', '#5b7d96'], 4],   // blue with amber collarette
-    [['#7d8b8f', '#4f6f86'], 3],   // grey-blue
-    [['#8f7a3e', '#5d7a4c'], 2],   // green
-    [['#7b4f22', '#5b6b45'], 2],   // hazel
-    [['#4a2b14', '#3a2412'], 2],   // brown
-    [['#6b4a2a', '#4d6070'], 1]    // mixed
+    // [inner (near pupil), outer] sRGB. Baltic population: mostly light
+    // (blue-grey, grey, green-grey), with hazel and brown minorities; muted,
+    // since real irises are far less saturated than they are remembered.
+    [['#7a7464', '#6b7477'], 2.2],   // blue-grey
+    [['#78756a', '#73746f'], 2.4],   // grey
+    [['#80704c', '#5c7186'], 1.1],   // light blue, amber collarette
+    [['#7d7442', '#5f6e55'], 2.0],   // green-grey
+    [['#7a5228', '#6a6640'], 1.9],   // hazel
+    [['#6b4524', '#5a4026'], 1.6],   // light brown
+    [['#3e2614', '#2f1e12'], 1.1]    // dark brown
 ];
 
 // Grooming detail: hairline shape, flow, texture, brow/lash/beard trims.
@@ -360,7 +363,7 @@ export function derivePersona(info = {}) {
             // Female heads ~96% of male; the torso is scaled separately
             // (TorsoModel divides this base out) so the head is not dwarfed.
             headScale: (female ? 0.965 : 1.0) * (0.98 + rng() * 0.05),
-            fullness: Math.max(0, Math.min(1, rng() * 0.75 + ageT * 0.25 + (female ? 0.12 : 0))),
+            fullness: Math.max(0, Math.min(1, rng() * 0.75 + ageT * 0.25 + (female ? 0.05 : 0))),
             jaw: rng() * 2 - 1,
             browRidge: female ? -0.6 - rng() * 0.3 : rng() * 0.7,
             nose: (rng() * 2 - 1) * 0.6,
@@ -413,7 +416,9 @@ export function derivePersona(info = {}) {
             necklace,
             earrings,
             collar,
-            lapel: female ? (rng() > 0.3) : true,
+            // Collarless jackets only over crew tops (the draw is kept so the
+            // following values stay stable).
+            lapel: female ? (rng() > 0.3 || collar !== 'crew') : true,
             pin: rng() < 0.3,
             ...wardrobeExtras(seed, tiePattern, tieColor, accent)
         },
