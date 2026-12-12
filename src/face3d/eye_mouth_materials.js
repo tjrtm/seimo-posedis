@@ -354,6 +354,9 @@ export function createTeethMaterial(deformUniforms, mouthUniforms) {
                 mouthDark = mix(mouthDark, mouthDark * 0.7, clamp(uMouthOpen * 1.6, 0.0, 1.0));
                 // Per-tooth tone (teeth are ~8 mm wide along the arch).
                 float ang = atan(vRest.x, vRest.z - 0.075);
+                // Teeth behind the canines sit in the cheek's shadow; seen in
+                // 3/4 view they otherwise catch the key light like metal.
+                mouthDark = max(mouthDark, 0.85 * smoothstep(0.3, 0.62, abs(ang)));
                 float toothF = ang / 0.13 + 0.5;
                 float toothId = floor(toothF) + (vRest.y < -0.0335 ? 40.0 : 0.0);
                 float tone = 0.84 + 0.18 * teethHash(toothId + 3.0);
@@ -374,10 +377,10 @@ export function createTeethMaterial(deformUniforms, mouthUniforms) {
             ['#include <aomap_fragment>', /* glsl */`
                 reflectedLight.indirectDiffuse *= 1.0 - mouthDark;
                 reflectedLight.indirectSpecular *= (1.0 - mouthDark) * (1.0 - mouthDark);
-                reflectedLight.directSpecular *= 1.0 - mouthDark * 0.8;
+                reflectedLight.directSpecular *= (1.0 - mouthDark) * (1.0 - mouthDark);
                 #ifdef USE_CLEARCOAT
                     clearcoatSpecularIndirect *= (1.0 - mouthDark) * (1.0 - mouthDark);
-                    clearcoatSpecularDirect *= 1.0 - mouthDark * 0.8;
+                    clearcoatSpecularDirect *= (1.0 - mouthDark) * (1.0 - mouthDark);
                 #endif
             `]
         ]
