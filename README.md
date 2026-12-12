@@ -128,6 +128,14 @@ Visi konfigūracijos laukai dabar atidaromi per **⚙️ piktogramą** viršutin
 - Interaktyvus timeline su žymekliais
 - Keičiami atkūrimo greičiai (0.25x-10x) su slow motion
 
+### 🗣️ 3D kalbanti galva (sintetinis avataras)
+- WebGL (three.js) galva su 52 ARKit blendshape'ais, akimis, dantimis ir liežuviu; lūpų sinchronizacija valdoma `public/legacy/face_animation_engine.js` (`window.SeimasFaceAnimationEngine`) – iš TTS audio (Speaches, OpenAI ar xAI) arba vien iš teksto, kai įgarsinimas išjungtas.
+- Kiekvienam kalbėtojui deterministiškai sugeneruojama **sintetinė** išvaizda (veido forma, odos tonas, amžius, šukuosena, akiniai, barzda, apranga partijos spalvomis) – niekada nebandoma atkurti tikro žmogaus ir nenaudojamos nuotraukos.
+- Visi failai lokalūs (`public/legacy/face_assets/`, licencijos – `CREDITS.md`); jokių papildomų tinklo užklausų.
+- Jei WebGL2 nepasiekiamas ar nepavyksta įkelti failų, automatiškai naudojamas 2D `RealisticFace`, o po jo – senasis `AnimatedFace`.
+- Lūpų sinchronizacijos testai: `npm run test:face`. Kūrėjo stendas: `npm run dev` ir `http://localhost:5173/dev/face_lab.html` (į build neįtraukiamas).
+- *EN:* Synthetic WebGL talking head driven by the face animation engine (audio from any TTS provider, or text-only timing). Identities are generated from the speaker's name/party seed and never depict the real person. Falls back to the 2D face when WebGL2 or the assets are unavailable.
+
 ### 🔊 Speaches lokali teksto į kalbą
 - Integruota su [speaches.ai](https://speaches.ai) TTS serveriu veikiančiu lokaliai
 - Numatytasis modelis – `speaches-ai/Kokoro-82M-v1.0-ONNX`, prieinamas ir per `tts-1` alias
@@ -165,13 +173,17 @@ Visi konfigūracijos laukai dabar atidaromi per **⚙️ piktogramą** viršutin
 │   ├── App.jsx                         # React UI (kortelės, valdikliai)
 │   ├── App.css                         # Modernus tamsus stilius
 │   ├── chatgpt_signin.jsx              # ChatGPT prisijungimas + modelių pasirinkimas
+│   ├── face3d/                         # 3D kalbanti galva (three.js), register.js – fasadas
 │   └── main.jsx                        # React įkrova
 ├── public/
 │   ├── favicon.ico
 │   └── legacy/
 │       ├── seimas_stream_enhanced.js   # Branduolio logika + Node sesijų archyvai
 │       ├── seimas_members_data.js      # 141 nario duomenys (globalus Array)
-│       └── animated_face.js            # WebGL veido animacija
+│       ├── face_animation_engine.js    # Lūpų sinchronizacija (ARKit blendshape kadrai)
+│       ├── realistic_face.js           # 2D atsarginis kalbantis veidas
+│       ├── animated_face.js            # Senasis veido animacijos variantas
+│       └── face_assets/                # 3D galvos tinklelis, tekstūros, CREDITS.md
 ├── server/
 │   ├── chatgpt_auth.js                 # Vietinis OAuth, tokenų atnaujinimas ir generavimas
 │   └── chatgpt_auth.test.js            # Sintetiniai stream ir užklausų testai
@@ -216,6 +228,7 @@ Visi konfigūracijos laukai dabar atidaromi per **⚙️ piktogramą** viršutin
 - **CSS Grid/Flexbox** - responsive dizainas, slepiamas šoninis skydelis, modalinis nustatymų langas
 - **Local Storage** - API raktų ir nustatymų saugojimas naršyklėje
 - **Embedded Data** - 141 narių profiliai kode (jokių HTTP užklausų)
+- **three.js (WebGL2)** - sintetinė 3D kalbanti galva su PBR oda, plaukų gijomis ir kino stiliaus post-procesu
 - **Store-only ZIP import/export** - offline sesijų peržiūra su garsu, be API rakto
 
 ## Pavyzdžiai

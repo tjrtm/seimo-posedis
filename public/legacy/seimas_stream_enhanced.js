@@ -241,8 +241,25 @@ class EnhancedSeimasLiveStream {
     }
 
     initializeAnimatedFace() {
-        // Prefer the realistic, audio-driven talking head; fall back to the
-        // legacy cartoon face only if the new module is unavailable.
+        // Preference order: WebGL 3D talking head (src/face3d, registered as
+        // window.SeimasTalkingHead by the Vite bundle) → 2D RealisticFace →
+        // legacy cartoon AnimatedFace. The 3D facade falls back to the 2D
+        // faces on its own if WebGL or its assets are unavailable.
+        if (typeof window.SeimasTalkingHead === 'function') {
+            try {
+                this.animatedFace = new window.SeimasTalkingHead('chambersView');
+                this.applyFaceLanguage();
+                console.log('SeimasTalkingHead initialized (3D, with 2D fallback)');
+                return;
+            } catch (error) {
+                console.error('Error initializing SeimasTalkingHead:', error);
+            }
+        } else if (!this.faceUpgradeListener) {
+            // The module bundle may register the 3D head after this controller
+            // started; upgrade once it appears (event-driven, no timeouts).
+            this.faceUpgradeListener = () => this.upgradeToTalkingHead();
+            window.addEventListener('seimas:talking-head-registered', this.faceUpgradeListener, { once: true });
+        }
         if (typeof RealisticFace !== 'undefined') {
             try {
                 this.animatedFace = new RealisticFace('chambersView');
@@ -261,6 +278,41 @@ class EnhancedSeimasLiveStream {
             }
         } else {
             console.warn('No face renderer found - face animation disabled');
+        }
+    }
+
+    upgradeToTalkingHead() {
+        if (typeof window.SeimasTalkingHead !== 'function') return;
+        if (this.animatedFace instanceof window.SeimasTalkingHead) return;
+        const previous = this.animatedFace;
+        try {
+            if (previous && typeof previous.destroy === 'function') previous.destroy();
+            this.animatedFace = new window.SeimasTalkingHead('chambersView');
+            this.applyFaceLanguage();
+            if (typeof this.animatedFace.setRate === 'function') this.animatedFace.setRate(this.speedMultiplier || 1);
+            const event = this.events?.[this.currentEventIndex];
+            if (event && event.speaker) {
+                const persona = (this.seimasMembers || []).find(member => member && member.name === event.speaker) || {};
+                this.animatedFace.setSpeaker({
+                    name: event.speaker,
+                    party: event.party,
+                    title: event.title,
+                    gender: this.genderForSpeaker(event.speaker),
+                    personality: persona.personality,
+                    tone: persona.tone
+                });
+            }
+            console.log('SeimasTalkingHead (3D) initialized after late registration');
+        } catch (error) {
+            console.error('Error upgrading to SeimasTalkingHead:', error);
+            this.animatedFace = previous;
+        }
+    }
+
+    applyFaceLanguage() {
+        // Lip-sync phoneme rules follow the session language (lt/en).
+        if (this.animatedFace && typeof this.animatedFace.setLanguage === 'function') {
+            this.animatedFace.setLanguage(this.sessionLanguage === 'en' ? 'en' : 'lt');
         }
     }
 
@@ -395,7 +447,7 @@ class EnhancedSeimasLiveStream {
             this.updateSpeedSelectorState();
 
             // Update animated face speech rate
-            if (this.animatedFace) {
+            if (this.animatedFace && typeof this.animatedFace.setRate === 'function') {
                 this.animatedFace.setRate(this.speedMultiplier);
             }
 
@@ -1050,6 +1102,7 @@ class EnhancedSeimasLiveStream {
         if (this.sessionLanguageSelect) {
             this.sessionLanguageSelect.value = this.sessionLanguage;
         }
+        this.applyFaceLanguage();
     }
 
     saveSessionLanguagePreference() {
@@ -1067,6 +1120,7 @@ class EnhancedSeimasLiveStream {
             this.sessionLanguageSelect.value = nextValue;
         }
         this.saveSessionLanguagePreference();
+        this.applyFaceLanguage();
         const statusNote = nextValue === 'en'
             ? 'Session language switched to English. Regenerate a transcript to apply the change.'
             : 'Sesijos kalba nustatyta į lietuvių. Sugeneruokite naują stenogramą, kad pritaikytumėte.';
@@ -3632,6 +3686,11 @@ IMPORTANT: Produce 50-60 events and respond ONLY with JSON.
         if (this.isPlaying) {
             this.pause();
         } else {
+            // Unlock the lip-sync AudioContext inside the user gesture.
+            const engine = window.SeimasFaceAnimationEngine;
+            if (engine && typeof engine.resumeAudio === 'function') {
+                engine.resumeAudio();
+            }
             this.play();
         }
     }
@@ -3956,6 +4015,11 @@ IMPORTANT: Produce 50-60 events and respond ONLY with JSON.
                 personality: persona.personality,
                 tone: persona.tone
             });
+            // Without TTS audio, animate the mouth from the text alone.
+            if (!this.textToSpeechEnabled && !this.streamLiveFromTTS && this.isPlaying
+                && typeof this.animatedFace.speak === 'function' && event.text) {
+                this.animatedFace.speak(event.text, this.speedMultiplier || 1);
+            }
         }
 
         // Add live update (with per-message audio download when available)

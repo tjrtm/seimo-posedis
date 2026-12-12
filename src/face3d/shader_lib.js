@@ -1,0 +1,123 @@
+// Shared GLSL snippets and material patching helpers for the 3D head.
+import * as THREE from 'three';
+
+// Uniforms shared by every material that renders part of the head (skin,
+// eyes, mouth, hair, brows, glasses). One object, referenced everywhere, so a
+// single update per frame drives all passes including shadow depth.
+export function createDeformUniforms() {
+    return {
+        uHeadEuler: { value: new THREE.Vector3() },       // pitch, yaw, roll (radians)
+        uHeadOffset: { value: new THREE.Vector3() },      // metres
+        uHeadPivot: { value: new THREE.Vector3(0, -0.045, -0.015) },
+        uNeckRange: { value: new THREE.Vector2(-0.112, -0.035) },
+        uEyeCenter: { value: [new THREE.Vector3(0.031, 0.036, 0.08), new THREE.Vector3(-0.031, 0.036, 0.08)] },
+        uEyeRot: { value: [new THREE.Matrix3(), new THREE.Matrix3()] },
+        uTime: { value: 0 }
+    };
+}
+
+export const DEFORM_PARS = /* glsl */`
+uniform vec3 uHeadEuler;
+uniform vec3 uHeadOffset;
+uniform vec3 uHeadPivot;
+uniform vec2 uNeckRange;
+uniform vec3 uEyeCenter[2];
+uniform mat3 uEyeRot[2];
+uniform float uTime;
+#ifdef SEIMAS_EYES
+attribute float aPart;
+#endif
+
+mat3 seimasRot(vec3 e) {
+    float cx = cos(e.x), sx = sin(e.x);
+    float cy = cos(e.y), sy = sin(e.y);
+    float cz = cos(e.z), sz = sin(e.z);
+    mat3 rx = mat3(1.0, 0.0, 0.0, 0.0, cx, sx, 0.0, -sx, cx);
+    mat3 ry = mat3(cy, 0.0, -sy, 0.0, 1.0, 0.0, sy, 0.0, cy);
+    mat3 rz = mat3(cz, sz, 0.0, -sz, cz, 0.0, 0.0, 0.0, 1.0);
+    return ry * rx * rz;
+}
+
+float seimasHeadWeight(vec3 rest) {
+    return smoothstep(uNeckRange.x, uNeckRange.y, rest.y);
+}
+
+int seimasEyeIndex() {
+    #ifdef SEIMAS_EYES
+        float p = floor(aPart + 0.5);
+        if (p == 6.0 || p == 8.0) return 0;
+        if (p == 7.0 || p == 9.0) return 1;
+    #endif
+    return -1;
+}
+
+vec3 seimasEyeRotate(vec3 p, int eye) {
+    if (eye == 0) return uEyeCenter[0] + uEyeRot[0] * (p - uEyeCenter[0]);
+    if (eye == 1) return uEyeCenter[1] + uEyeRot[1] * (p - uEyeCenter[1]);
+    return p;
+}
+
+vec3 seimasEyeRotateDir(vec3 n, int eye) {
+    if (eye == 0) return uEyeRot[0] * n;
+    if (eye == 1) return uEyeRot[1] * n;
+    return n;
+}
+
+vec3 seimasDeformPosition(vec3 p, vec3 rest) {
+    p = seimasEyeRotate(p, seimasEyeIndex());
+    float w = seimasHeadWeight(rest);
+    mat3 r = seimasRot(uHeadEuler * w);
+    return uHeadPivot + r * (p - uHeadPivot) + uHeadOffset * w;
+}
+
+vec3 seimasDeformNormal(vec3 n, vec3 rest) {
+    n = seimasEyeRotateDir(n, seimasEyeIndex());
+    return seimasRot(uHeadEuler * seimasHeadWeight(rest)) * n;
+}
+`;
+
+/**
+ * Patches a built-in material so that it follows the head pose (neck bend,
+ * eye rotation). `extra` lets callers inject more code:
+ *   { defines, uniforms, vertexPars, vertexBegin, vertexPost, fragmentPars,
+ *     fragmentReplace: [[search, replacement], ...], cacheKey }
+ */
+export function patchHeadMaterial(material, deformUniforms, extra = {}) {
+    material.defines = Object.assign({}, material.defines || {}, extra.defines || {});
+    const prev = material.onBeforeCompile;
+    material.onBeforeCompile = (shader, renderer) => {
+        if (prev) prev(shader, renderer);
+        Object.assign(shader.uniforms, deformUniforms, extra.uniforms || {});
+        let vs = shader.vertexShader;
+        vs = vs.replace('#include <common>', '#include <common>\n' + DEFORM_PARS + (extra.vertexPars || ''));
+        if (extra.vertexBegin) {
+            vs = vs.replace('#include <begin_vertex>', extra.vertexBegin);
+        }
+        if (vs.includes('#include <defaultnormal_vertex>')) {
+            vs = vs.replace('#include <defaultnormal_vertex>',
+                'objectNormal = seimasDeformNormal(objectNormal, position);\n#include <defaultnormal_vertex>');
+        }
+        vs = vs.replace('#include <skinning_vertex>',
+            '#include <skinning_vertex>\ntransformed = seimasDeformPosition(transformed, position);\n' + (extra.vertexPost || ''));
+        shader.vertexShader = vs;
+        let fs = shader.fragmentShader;
+        if (extra.fragmentPars) fs = fs.replace('#include <common>', '#include <common>\n' + extra.fragmentPars);
+        for (const [search, replacement] of extra.fragmentReplace || []) {
+            if (!fs.includes(search)) {
+                console.warn('Head shader patch target missing:', search);
+            }
+            fs = fs.replace(search, replacement);
+        }
+        shader.fragmentShader = fs;
+        if (extra.onShader) extra.onShader(shader);
+    };
+    const key = 'seimas-head:' + (extra.cacheKey || material.type);
+    material.customProgramCacheKey = () => key;
+    return material;
+}
+
+/** Depth / distance materials for shadow casting that follow the head pose. */
+export function createHeadDepthMaterial(deformUniforms, extra = {}) {
+    const material = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
+    return patchHeadMaterial(material, deformUniforms, Object.assign({}, extra, { cacheKey: 'depth:' + (extra.cacheKey || '') }));
+}

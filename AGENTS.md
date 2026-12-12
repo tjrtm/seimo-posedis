@@ -4,6 +4,10 @@
 - `src/` (React) – primary UI, layout, and controls (`App.jsx`, hooks, styles).
 - `public/legacy/seimas_stream_enhanced.js` – core simulation, AI integration, timeline, storage (shared by React + Node archyvas API).
 - `public/legacy/animated_face.js` – optional speaking face animation (attached globally).
+- `src/face3d/` – WebGL (three.js) synthetic talking head. `register.js` is imported by `src/main.jsx` and exposes `window.SeimasTalkingHead` (same API as `RealisticFace`: `setSpeaker`, `syncWithAudioElement`, `speak`, `setRate`, `setLanguage`, `stop`, `detachExternalAudio`, `destroy`); the renderer is lazy-loaded and falls back to `RealisticFace` → `AnimatedFace` without WebGL2 or assets.
+- `public/legacy/face_animation_engine.js` – lip-sync/expression engine (`window.SeimasFaceAnimationEngine`, owns the Web Audio graph); test with `npm run test:face`.
+- `public/legacy/realistic_face.js` – 2D canvas fallback face.
+- `public/legacy/face_assets/` – head mesh (derived from ICT-FaceKit, MIT), procedural textures/backdrop; every third-party asset must be listed in `CREDITS.md`. Regenerate with `tools/face_assets/*.py`.
 - `public/legacy/seimas_members_data.js` – embedded member metadata for offline use.
 - `seimas/` – 141 member profiles as Markdown (`First_Lastname-####.md`).
 - `sessions/` – generated transcripts (JSON); kept empty by default (`.gitkeep`).
@@ -36,6 +40,7 @@
   - Transcript generation flow works with an API key and saves to `sessions/` when permitted.
   - No errors in DevTools console.
 - Use the React modal to validate member data loads and ensure `SEIMAS_MEMBERS_DATA` is attached before initialization.
+- Talking head: speaker changes swap to a new synthetic identity, the mouth follows TTS audio from any provider (or text timing when TTS is off), and the console shows no WebGL errors. Use `http://localhost:5173/dev/face_lab.html` (dev only) to inspect identities and poses. Identities must stay synthetic – never add photos, scans or likeness tuning of real members.
 - Local TTS smoke test: with Speaches running, enable the TTS checkbox, confirm POST `http://localhost:8000/v1/audio/speech` returns 200 and that generated audio plays in the timeline.
 
 ## Commit & Pull Request Guidelines

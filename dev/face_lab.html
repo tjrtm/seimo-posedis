@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="lt">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Face lab (dev only)</title>
+    <style>
+      html, body { margin: 0; background: #111; color: #ddd; font: 13px sans-serif; }
+      #stage { width: 960px; height: 540px; position: relative; }
+      #info { padding: 6px 10px; }
+    </style>
+  </head>
+  <body>
+    <!-- Development harness for the 3D head; not part of the production build. -->
+    <div id="stage"></div>
+    <div id="info"></div>
+    <script src="/legacy/realistic_face.js"></script>
+    <script src="/legacy/face_animation_engine.js"></script>
+    <script type="module" src="/src/face3d/dev/face_lab.js"></script>
+  </body>
+</html>
