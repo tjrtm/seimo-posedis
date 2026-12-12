@@ -224,7 +224,8 @@ export function sculptIdentity(positions, normals, ranges, persona) {
         }
         if (!isEye) {
             // Jaw width below the mouth corners (also moves teeth/mouth interior coherently).
-            const jawW = smoothstep(-0.02, -0.07, y) * (1 + (female ? -0.05 : 0.02) + b.jaw * 0.035);
+            // Women only slightly narrower: more tapered the chin to a V.
+            const jawW = smoothstep(-0.02, -0.07, y) * (1 + (female ? -0.015 : 0.02) + b.jaw * 0.035);
             const jawScale = 1 + (jawW - smoothstep(-0.02, -0.07, y)) ;
             x *= jawScale;
             // Neck thickness.

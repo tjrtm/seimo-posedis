@@ -815,12 +815,14 @@ export class HeadRenderer {
             top = this.framing.top;
             bottom = this.framing.bottom;
         } else {
-            // Frame height (m): ~0.53 in wide frames (crown to mid chest); tall
-            // frames dolly back to keep ~0.44 m of shoulders. Eyes sit on the
-            // upper-third line; tall frames keep the extra room below the chin
-            // for the lower-third graphics.
-            const height = THREE.MathUtils.clamp(Math.max(0.53, 0.44 / aspect), 0.53, 0.74);
-            top = eyeY + 0.163 + (height - 0.53) * 0.1;
+            // Interview close-up: frame height ~0.44 m in wide frames (top of
+            // the hair near the top edge, frame bottom at the upper chest, the
+            // face ~40% of the frame), so at the usual ~500 px stage skin and
+            // features get enough pixels. Tall frames dolly back to keep
+            // ~0.36 m of shoulders. Eyes sit on the upper-third line; tall
+            // frames keep the extra room below the chin for the lower third.
+            const height = THREE.MathUtils.clamp(Math.max(0.44, 0.36 / aspect), 0.44, 0.66);
+            top = eyeY + 0.14 + (height - 0.44) * 0.1;
             bottom = top - height;
         }
         const height = top - bottom;

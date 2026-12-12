@@ -104,7 +104,63 @@ function constrainIdentity(raw, female, rng, character = 0) {
     for (let i = 0; i < IDENTITY_DIMORPHISM.length; i++) along += id[i] * IDENTITY_DIMORPHISM[i] / dm;
     const target = (female ? -0.75 : 0.55) + (rng() - 0.5) * 0.5;
     for (let i = 0; i < IDENTITY_DIMORPHISM.length; i++) id[i] += (target - along) * IDENTITY_DIMORPHISM[i] / dm;
+    if (female) constrainFemaleProportions(id);
     return id;
+}
+
+// Linear response of face proportions to each identity mode (per unit
+// coefficient, measured on the neutral mesh from landmarks: n-gn over
+// cheekbone width, gonial and chin width over cheekbone width, sn-gn over
+// n-gn, crown height over n-gn) with the band adult women fall in. The
+// dimorphism shift alone gives narrow jaws and chins, tall crania and a tail
+// of long faces; this keeps each proportion inside the band (values outside
+// are pulled most of the way in, so variety inside the band is kept).
+const FEMALE_PROPORTIONS = [
+    // facial index (n-gn / cheekbone width): no long faces
+    { base: 0.7686, lo: 0.72, hi: 0.78, j: [-0.0160, -0.0089, -0.0137, 0.0061, -0.0053, -0.0085, 0.0240, 0.0151, 0.0003, 0, 0.0026, -0.0027, -0.0007, -0.0002, -0.0051, 0.0020, 0.0009, -0.0023, -0.0048, -0.0004, 0, 0.0041, -0.0038, 0.0011, -0.0057, 0, -0.0019, -0.0044, 0, 0.0040, -0.0029, -0.0033] },
+    // jaw (gonial) width / cheekbone width
+    { base: 0.7778, lo: 0.77, hi: 0.81, j: [-0.0110, 0.0053, -0.0075, 0.0107, 0.0003, -0.0107, 0.0054, -0.0016, 0.0057, 0, -0.0022, 0.0041, 0.0029, 0.0068, -0.0058, -0.0006, 0.0005, -0.0069, -0.0020, 0, 0, 0.0030, -0.0003, 0.0007, -0.0062, 0, -0.0022, -0.0017, 0, -0.0012, -0.0028, -0.0003] },
+    // chin width / cheekbone width
+    { base: 0.2088, lo: 0.2, hi: 0.228, j: [-0.0043, -0.0025, -0.0022, 0.0050, 0.0014, -0.0072, 0.0059, -0.0009, 0.0018, 0, 0.0003, -0.0034, -0.0026, 0.0019, -0.0008, -0.0014, 0.0012, -0.0022, -0.0006, -0.0011, 0, 0.0053, -0.0030, 0.0003, -0.0051, 0, -0.0005, -0.0018, 0, 0.0029, -0.0027, -0.0009] },
+    // lower face share (sn-gn / n-gn)
+    { base: 0.5714, lo: 0.55, hi: 0.58, j: [0.0009, -0.0041, -0.0105, 0.0036, -0.0029, -0.0018, 0.0034, 0.0022, -0.0007, 0, 0.0044, 0.0051, 0.0042, 0.0018, -0.0042, 0.0039, -0.0012, 0.0024, 0.0037, 0.0004, 0, 0.0021, -0.0002, -0.0017, -0.0003, 0, -0.0008, -0.0006, 0, 0.0002, -0.0005, -0.0001] },
+    // cranial height above the nasion / n-gn (tall foreheads)
+    { base: 0.9515, lo: 0.88, hi: 0.96, j: [0.0156, -0.0152, -0.0120, 0.0032, 0.0239, 0.0158, -0.0066, 0.0018, -0.0084, 0, -0.0101, -0.0074, 0.0016, 0.0161, -0.0114, -0.0081, -0.0012, 0.0080, 0.0042, 0.0147, 0, -0.0050, 0.0018, -0.0062, 0.0039, 0, 0.0047, 0.0051, 0, -0.0019, 0.0064, 0.0026] }
+];
+let femaleRows = null;
+
+// Each proportion's response with the dimorphism direction removed, so the
+// corrections leave the sex-typical component untouched.
+function femaleProportionRows() {
+    if (femaleRows) return femaleRows;
+    const dm = Math.hypot(...IDENTITY_DIMORPHISM);
+    femaleRows = FEMALE_PROPORTIONS.map(({ j }) => {
+        const r = j.slice();
+        let dot = 0;
+        for (let i = 0; i < IDENTITY_DIMORPHISM.length; i++) dot += r[i] * IDENTITY_DIMORPHISM[i] / dm;
+        for (let i = 0; i < IDENTITY_DIMORPHISM.length; i++) r[i] -= dot * IDENTITY_DIMORPHISM[i] / dm;
+        let n2 = 0;
+        for (const v of r) n2 += v * v;
+        return { r, n2 };
+    });
+    return femaleRows;
+}
+
+// Cyclic projections (minimum-norm steps) onto each proportion band.
+function constrainFemaleProportions(id) {
+    const rows = femaleProportionRows();
+    for (let pass = 0; pass < 4; pass++) {
+        FEMALE_PROPORTIONS.forEach((p, k) => {
+            let v = p.base;
+            for (let i = 0; i < id.length && i < p.j.length; i++) v += p.j[i] * id[i];
+            const excess = v > p.hi ? v - p.hi : v < p.lo ? v - p.lo : 0;
+            if (!excess) return;
+            const { r, n2 } = rows[k];
+            const step = -excess * 0.8 / n2;
+            for (let i = 0; i < id.length && i < r.length; i++) id[i] += step * r[i];
+        });
+    }
+    for (let i = 0; i < id.length; i++) id[i] = Math.max(-2.3, Math.min(2.3, id[i]));
 }
 
 // Two-layer chromophore reflectance (same model as the skin shader), used for
