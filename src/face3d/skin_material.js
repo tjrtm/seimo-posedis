@@ -216,6 +216,14 @@ float skinMicroFade;
 float skinNeckEdge;
 float skinCorner;
 vec3 skinAlbedo;
+// Pixel-scale pore / sebum field for the specular only (see SKIN_ALBEDO):
+// zero-mean variation, its strength, its tangent-space slope and the
+// resulting specular normal.
+float skinSpecField;
+float skinSpecAmt;
+float skinSpecScale;
+vec2 skinSpecSlope;
+vec3 skinSpecNormal;
 
 // Two-layer chromophore reflectance. Absorption spectra reduced to RGB
 // (eumelanin ~ lambda^-3.5; oxy-haemoglobin low in red, high in green;
@@ -267,22 +275,26 @@ void RE_Direct_Skin( const in IncidentLight directLight, const in vec3 geometryP
     vec3 sss = vec3( skinLut( nlR, curv ).r, skinLut( nlG, curv ).g, skinLut( nlB, curv ).b );
 
     float dotNL = saturate( nlB );
-    float dotNV = saturate( dot( geometryNormal, geometryViewDir ) );
+    // The highlight sees the pore-scale specular normal; diffuse does not.
+    float dotNLs = saturate( dot( skinSpecNormal, L ) );
+    float dotNV = saturate( dot( skinSpecNormal, geometryViewDir ) );
     vec3 H = normalize( L + geometryViewDir );
-    float dotNH = saturate( dot( geometryNormal, H ) );
+    float dotNH = saturate( dot( skinSpecNormal, H ) );
     float dotVH = saturate( dot( geometryViewDir, H ) );
     float F = 0.028 + ( 1.0 - 0.028 ) * pow( 1.0 - dotVH, 5.0 );
     float r = material.roughness;
     // Softbox-sized lights: a broad sheen lobe carries more of the energy so
     // the T-zone highlight spreads instead of forming a glossy blob.
-    float spec = 0.75 * skinGGX( r * 0.85, 0.03, dotNL, dotNV, dotNH ) + 0.25 * skinGGX( min( 1.0, r * 1.5 ), 0.03, dotNL, dotNV, dotNH );
+    float spec = 0.75 * skinGGX( r * 0.85, 0.03, dotNLs, dotNV, dotNH ) + 0.25 * skinGGX( min( 1.0, r * 1.5 ), 0.03, dotNLs, dotNV, dotNH );
     float specOcc = ( 1.0 - 0.7 * skinCavity ) * mix( 1.0, skinAo, 0.6 );
+    // Pore clusters and sebum: cavities trap the highlight, plateaus keep it.
+    specOcc *= clamp( 1.0 - skinSpecField * 3.0 * skinSpecAmt, 0.5, 1.4 ) * skinSpecScale;
     // Back/rim lights cast no shadow maps: the head would hide them from
     // surfaces facing the camera, so they only graze silhouettes.
     float behind = saturate( -dot( L, geometryViewDir ) * 2.5 );
     float rimAtt = mix( 1.0, smoothstep( 0.5, 0.06, dotNV ), behind );
     specOcc *= rimAtt;
-    reflectedLight.directSpecular += lightCol * dotNL * F * spec * specOcc * ( 1.0 - skinInterior );
+    reflectedLight.directSpecular += lightCol * dotNLs * F * spec * specOcc * ( 1.0 - skinInterior );
     #ifdef USE_SHEEN
         sheenSpecularDirect += dotNL * lightCol * BRDF_Sheen( L, geometryViewDir, geometryNormal, material.sheenColor, material.sheenRoughness );
     #endif
@@ -359,6 +371,24 @@ float footprint = length( fwidth( microUv ) ) * 512.0;
 skinMicroFade = 1.0 / ( 1.0 + max( footprint - 0.8, 0.0 ) * 0.9 );
 skinCavity = clamp( (micro.a - 0.5) * 1.6, 0.0, 1.0 );
 float part = floor( vPart + 0.5 );
+// Real pores are far below a pixel at broadcast framing (~11-24 pore-map
+// texels per pixel), so the mip-filtered relief above leaves a perfectly
+// even highlight. What survives in a camera is pore clustering and the
+// uneven sebum film between pores: modelled with two magnified octaves of
+// the same relief, cross-faded so the active one has features of 1-2 pixels
+// (the 0.4 octave at close-up, the 0.19 octave at medium framing), and
+// faded out beyond that so it never sparkles; sampled slightly blurred
+// (mip bias) so it reads as pore density, not enlarged single pores.
+// Specular only: intensity, roughness and slope.
+{
+    float oT = clamp( log2( footprint * 0.4 / 4.5 ) / 1.07, 0.0, 1.0 );
+    float oFade = 1.0 / ( 1.0 + max( footprint * 0.19 - 6.0, 0.0 ) * 0.6 );
+    vec4 oA = texture( tSkinMicro, mat2( 0.6, -0.8, 0.8, 0.6 ) * microUv * 0.4 + 0.53, 0.7 );
+    vec4 oB = texture( tSkinMicro, mat2( -0.28, 0.96, -0.96, -0.28 ) * microUv * 0.19 + 0.21, 0.7 );
+    vec4 o = mix( oA, oB, oT ) * oFade + vec4( 0.5 ) * ( 1.0 - oFade );
+    skinSpecField = o.a - 0.5;
+    skinSpecSlope = o.xy * 2.0 - 1.0;
+}
 
 // Interior of mouth / eye sockets: darker, wetter, redder.
 float mouthSocket = part == 1.0 ? 1.0 : 0.0;
@@ -478,40 +508,60 @@ albedo = mix( albedo, albedo * vec3( 0.7, 0.6, 0.58 ), eyeSocket );
 skinAlbedo = albedo;
 diffuseColor.rgb = albedo;
 // Debug views: 1 albedo, 2 maps, 3 AO, 4 curvature/thin, 5 specular only,
-// 6 regions (oil / flush / lips).
-skinDebugColor = uSkinDebug > 5.5 ? vec3( maps2.g, maps.r, lips ) : uSkinDebug < 1.5 ? albedo : uSkinDebug < 2.5 ? vec3( maps.g, maps.r, maps.b ) : uSkinDebug < 3.5 ? vec3( texture2D( tSkinNormal, vUv ).b ) : vec3( maps3.a, maps3.b, maps3.g );
+// 6 regions (oil / flush / lips), 7 pore texels per pixel / 32.
+skinDebugColor = uSkinDebug > 6.5 ? vec3( footprint / 32.0 ) : uSkinDebug > 5.5 ? vec3( maps2.g, maps.r, lips ) : uSkinDebug < 1.5 ? albedo : uSkinDebug < 2.5 ? vec3( maps.g, maps.r, maps.b ) : uSkinDebug < 3.5 ? vec3( texture2D( tSkinNormal, vUv ).b ) : vec3( maps3.a, maps3.b, maps3.g );
 float skinOil = maps2.g;
 float skinLips = lips;
 float skinBeard = beard;
 float skinScalp = scalp;
 float skinPeri = maps2.b;
+// Pore-cluster strength: full on young skin (whose photo detail is
+// suppressed), lighter on older skin that already carries texture; weak on
+// lips, lids, scalp and interiors.
+skinSpecAmt = ( 0.35 + 0.95 * uPhotoYouth ) * ( 1.0 - 0.8 * lips ) * ( 1.0 - 0.6 * smoothstep( 0.1, 0.5, maps2.b ) )
+    * ( 1.0 - 0.7 * clamp( scalp, 0.0, 1.0 ) ) * ( 1.0 - skinInterior ) * ( 1.0 - skinNeckEdge );
+// Regional specular strength (measured faces: forehead and nose reflect
+// clearly more than cheeks): the sebum-rich T-zone keeps a defined sheen,
+// drier cheeks and jaw only a faint one. Strongest split on young skin.
+{
+    float youthN = clamp( uPhotoYouth / 0.7, 0.0, 1.0 );
+    float tz = smoothstep( 0.15, 0.7, maps2.g );
+    skinSpecScale = mix( mix( 0.84, 0.7, youthN ), mix( 1.0, 1.08, youthN ), tz );
+    skinSpecScale = mix( skinSpecScale, 1.0, max( lips, skinInterior ) );
+    // Neck edge: the value the chest-skin material uses.
+    skinSpecScale = mix( skinSpecScale, mix( 0.84, 0.7, youthN ), skinNeckEdge );
+}
 `;
 
 const SKIN_ROUGHNESS = /* glsl */`
 float roughnessFactor = roughness;
-// T-zone only mildly glossier; cheeks, jaw and temples matte.
-roughnessFactor = mix( roughnessFactor + 0.07, roughnessFactor * 0.9, skinOil );
+// Oily T-zone glossier; cheeks, jaw and temples clearly matte (a broad,
+// dim lobe), so the two read differently under the key.
+roughnessFactor = mix( roughnessFactor + 0.12, roughnessFactor * 0.88, skinOil );
 roughnessFactor = mix( roughnessFactor, mix( 0.4, 0.3, uMakeup ), skinLips * 0.85 );
 roughnessFactor = mix( roughnessFactor, 0.62, max( skinBeard * 0.5, skinScalp * 0.7 ) );
 roughnessFactor = mix( roughnessFactor, 0.28, max( mouthSocket, eyeSocket ) );
 // Pores: cavities rougher; mip-filtered micro relief adds roughness.
 roughnessFactor += skinCavity * 0.08 * skinMicroFade + uMicroStrength * ( 0.03 + 0.1 * ( 1.0 - skinMicroFade ) );
 roughnessFactor += uAge * 0.04;
-// Young skin: smoother surface and more sebum, a little more sheen, mostly
-// in the T-zone (a uniform drop made young cheeks read as plastic).
-roughnessFactor -= uPhotoYouth * ( 0.03 + 0.1 * skinOil );
+// Young skin: more sebum, so more sheen, in the T-zone only (any drop on
+// the cheeks made young faces read as plastic).
+roughnessFactor -= uPhotoYouth * 0.13 * skinOil;
 // Patchy oil / dryness breaks the highlight up at medium distance.
 roughnessFactor *= 1.0 + toneCm * 0.5 - tone * 0.25;
 // Photo detail breaks the sheen up: darker structure (pores, lines,
 // blotches) is matte, brighter skin between them slightly glossier; the
 // mid band adds centimetre-scale oil/dry patches at medium distance.
 roughnessFactor *= 1.0 - clamp( skinPhotoLum, -0.25, 0.25 ) * 1.2 - clamp( skinPhotoMidLum, -0.15, 0.15 ) * 1.6;
+// Pore clusters rougher, sebum film between them smoother.
+roughnessFactor *= 1.0 + skinSpecField * 1.4 * skinSpecAmt;
 roughnessFactor = clamp( roughnessFactor, 0.3, 0.9 );
 `;
 
 const SKIN_NORMAL = /* glsl */`
 skinSmoothNormal = normal;
 skinMidNormal = normal;
+skinSpecNormal = normal;
 {
     // Tangent frame from screen-space derivatives (no tangent attribute).
     vec3 q0 = dFdx( - vViewPosition );
@@ -562,6 +612,7 @@ skinMidNormal = normal;
     vec2 detail = nMacro - wrinkleGrad - photoGrad + nMeso * ( 0.18 + 0.14 * uAge ) * poreMask * ( 1.0 - skinInterior );
     vec2 xy = detail + ( nMicro + nMicro2 * 0.5 ) * microAmt;
     normal = normalize( tbn * vec3( xy, 1.0 ) );
+    skinSpecNormal = normalize( tbn * vec3( xy + skinSpecSlope * 0.25 * skinSpecAmt * poreMask, 1.0 ) );
     // Scattering normals: red sees only the macro shape, green half the folds.
     skinSmoothNormal = normalize( tbn * vec3( nMacro * 0.5 - wrinkleGrad * 0.2, 1.0 ) );
     skinMidNormal = normalize( tbn * vec3( detail * 0.8 + nMicro * microAmt * 0.25, 1.0 ) );
@@ -573,6 +624,7 @@ skinMidNormal = normal;
         vec3 upV = normalize( ( viewMatrix * vec4( 0.0, 1.0, 0.0, 0.0 ) ).xyz );
         float tilt = skinNeckEdge * skinNeckEdge * 0.22;
         normal = normalize( normal + upV * tilt );
+        skinSpecNormal = normalize( skinSpecNormal + upV * tilt );
         skinSmoothNormal = normalize( skinSmoothNormal + upV * tilt );
         skinMidNormal = normalize( skinMidNormal + upV * tilt );
     }
@@ -587,7 +639,12 @@ const SKIN_AO = /* glsl */`
     vec3 aoC = mix( vec3( ao ), pow( vec3( ao ), vec3( 0.55, 1.0, 1.2 ) ), 0.8 ) * ( 1.0 - skinInterior * 0.85 );
     reflectedLight.indirectDiffuse *= aoC;
     float specAo = ao * ao * ( 1.0 - 0.5 * skinCavity ) * ( 1.0 - skinInterior * 0.9 ) * ( 1.0 - skinMouthIn * 0.85 );
-    reflectedLight.indirectSpecular *= specAo;
+    // Skin does not mirror the room evenly at grazing angles: micro-shadowing
+    // and vellus hair break the Fresnel rise up, so silhouettes get no even
+    // glossy outline.
+    float grazeS = pow( 1.0 - saturate( dot( geometryNormal, geometryViewDir ) ), 3.0 );
+    specAo *= 1.0 - grazeS * clamp( 0.35 + skinSpecField * 2.5 * skinSpecAmt, 0.0, 0.8 );
+    reflectedLight.indirectSpecular *= specAo * skinSpecScale;
     // Inner lips see the mouth and lips, not the (blue) room: what little
     // ambient light gets in is warm bounce.
     reflectedLight.indirectSpecular *= mix( vec3( 1.0 ), vec3( 1.0, 0.8, 0.65 ), skinMouthIn );
@@ -669,6 +726,10 @@ skinMouthIn = 0.0;
 skinMouthFwd = vec3( 0.0, 0.0, 1.0 );
 skinCurv = 0.12;
 skinThin = 0.0;
+skinSpecField = 0.0;
+skinSpecAmt = 0.0;
+skinSpecScale = mix( 0.84, 0.7, clamp( uPhotoYouth / 0.7, 0.0, 1.0 ) );
+skinSpecSlope = vec2( 0.0 );
 #ifdef USE_COLOR
     // The wardrobe's notch AO sits right where the neck crosses the chest;
     // ignore it there so the crossing does not read as a dark seam.
@@ -711,6 +772,7 @@ roughnessFactor = clamp( roughnessFactor, 0.22, 0.9 );
 const CHEST_NORMAL = /* glsl */`
 skinSmoothNormal = normal;
 skinMidNormal = normal;
+skinSpecNormal = normal;
 {
     vec3 q0 = dFdx( - vViewPosition );
     vec3 q1 = dFdy( - vViewPosition );
@@ -736,6 +798,7 @@ skinMidNormal = normal;
     vec3 upV = normalize( ( viewMatrix * vec4( 0.0, 1.0, 0.0, 0.0 ) ).xyz );
     float chestTop = smoothstep( -0.19, -0.163, vRest.y );
     normal = normalize( normal - upV * dot( normal, upV ) * chestTop * 0.5 );
+    skinSpecNormal = normal;
     skinMidNormal = normalize( skinMidNormal - upV * dot( skinMidNormal, upV ) * chestTop * 0.5 );
     skinSmoothNormal = normalize( skinSmoothNormal - upV * dot( skinSmoothNormal, upV ) * chestTop * 0.5 );
 }
