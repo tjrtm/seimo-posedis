@@ -787,6 +787,25 @@ function makeAnchor() {
     return { p: new Float64Array(3), n: new Float64Array(3), g: new Float64Array(3), i0: 0, i1: 0, i2: 0, w0: 0, w1: 0, w2: 0 };
 }
 
+// ============================================================ level of detail
+
+/**
+ * Hair quality tiers. Strands are drawn as a uniform random prefix (see
+ * StrandBuffer.shuffleForLod), so switching tier is a draw-range and uniform
+ * change, no rebuild. Fewer strands are compensated with wider ribbons, less
+ * sub-pixel fading and a denser scalp cap so the hair stays full and opaque.
+ */
+export const HAIR_TIERS = ['high', 'medium', 'low'];
+const LOD_FRACTIONS = {
+    scalp: { high: 1, medium: 0.58, low: 0.33 },
+    facial: { high: 1, medium: 0.62, low: 0.4 }
+};
+const LOD_COMPENSATION = {
+    high: { width: 1, cov: 1, opacity: 1, cap: 1 },
+    medium: { width: 1.28, cov: 0.75, opacity: 1.05, cap: 1.04 },
+    low: { width: 1.7, cov: 0.55, opacity: 1.1, cap: 1.1 }
+};
+
 // ============================================================ strand buffer
 
 // Typed-array pools per groom kind, reused across speaker rebuilds, so a cut
@@ -813,6 +832,9 @@ class StrandBuffer {
         this.hair = alloc('hair', Float32Array, nv * 4);
         this.hair2 = alloc('hair2', Uint8Array, nv * 4);
         this.index = alloc('index', Uint32Array, maxPoints * 6);
+        this.strandIndex = alloc('strandIndex', Uint32Array, (maxPoints >> 1) + 1);   // first index of each strand
+        this.ns = 0;
+        this.alloc = alloc;
         this.morph = morph;
         if (morph) {
             this.anchor = alloc('anchor', Uint16Array, nv * 4);
@@ -829,6 +851,7 @@ class StrandBuffer {
      */
     add(pts, count, n, rnd, width, white, opacity, anchors, lock = 0.5) {
         if (count < 2 || this.nv / 2 + count > this.maxPoints) return;
+        this.strandIndex[this.ns++] = this.ni;
         const base = this.nv;
         const P = this.pos, T = this.tan, N = this.nrm, A = this.hair, B = this.hair2, ix = this.index;
         const n0 = n[0] * 127, n1 = n[1] * 127, n2 = n[2] * 127;
@@ -875,6 +898,39 @@ class StrandBuffer {
         }
     }
 
+    /**
+     * Level of detail without a rebuild: rewrites the index buffer in a
+     * seeded random strand order, so any prefix is a uniform subset of the
+     * groom, and returns the index counts that end each tier's prefix (used
+     * as draw ranges). Strand vertices stay where they are.
+     */
+    shuffleForLod(seed, fractions) {
+        const ns = this.ns, ni = this.ni;
+        const counts = {};
+        if (!ns) return counts;
+        const order = this.alloc('lodOrder', Uint32Array, this.strandIndex.length);
+        for (let i = 0; i < ns; i++) order[i] = i;
+        const rng = mulberry32(seed);
+        for (let i = ns - 1; i > 0; i--) {
+            const j = Math.floor(rng() * (i + 1));
+            const t = order[i]; order[i] = order[j]; order[j] = t;
+        }
+        const src = this.index;
+        const dst = this.alloc('lodIndex', Uint32Array, src.length);
+        const marks = Object.entries(fractions).map(([tier, f]) => [tier, Math.max(1, Math.round(ns * f))]);
+        let w = 0;
+        for (let r = 0; r < ns; r++) {
+            const sIdx = order[r];
+            const a = this.strandIndex[sIdx], b = sIdx + 1 < ns ? this.strandIndex[sIdx + 1] : ni;
+            dst.set(src.subarray(a, b), w);
+            w += b - a;
+            for (const [tier, n] of marks) if (n === r + 1) counts[tier] = w;
+        }
+        // Swap buffers: the shuffled order becomes the geometry's index.
+        this.lodIndex = dst;
+        return counts;
+    }
+
     toGeometry() {
         if (!this.nv) return null;
         const nv = this.nv;
@@ -888,7 +944,7 @@ class StrandBuffer {
             g.setAttribute('aAnchor', new THREE.BufferAttribute(this.anchor.subarray(0, nv * 4), 4));
             g.setAttribute('aAnchorW', new THREE.BufferAttribute(this.anchorW.subarray(0, nv * 4), 4));
         }
-        g.setIndex(new THREE.BufferAttribute(this.index.subarray(0, this.ni), 1));
+        g.setIndex(new THREE.BufferAttribute((this.lodIndex || this.index).subarray(0, this.ni), 1));
         // Fixed bound around the head and shoulders (avoids a pass over the data).
         g.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, -0.05, 0), 0.45);
         return g;
@@ -1549,7 +1605,10 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
     // Long hair: softer self-shadowing so locks do not read as dark-edged cords.
     yield* buffer.bakeOcclusionStages(ctx.skull.centre, isLong ? 0.45 : 0.75, isLong ? 0.48 : 0.38, sliceMs);
     yield;
-    return buffer.toGeometry();
+    const lodCounts = buffer.shuffleForLod(persona.seed ^ 0x10d5eed, LOD_FRACTIONS.scalp);
+    const geo = buffer.toGeometry();
+    if (geo) geo.userData.lodCounts = lodCounts;
+    return geo;
 }
 
 // ================================================================ hair cap
@@ -1924,7 +1983,10 @@ function buildFacialHair(ctx, persona, morph, quality, stubbleOnly) {
         buffer.add(_pts, segs + 1, n, rng(), (0.8 + 0.4 * rng()) * (1 - 0.3 * edge) * mo, strandWhite(rng, greyP), (1 - 0.4 * edge) * (isMoustache && !stubble ? 0.6 + 0.3 * rng() : 1), anchors, isMoustache ? rng() : lock);
     }
     if (!stubble) buffer.bakeOcclusion(new THREE.Vector3(0, ctx.skull.centre.y - 0.07, ctx.skull.centre.z - 0.01), 0.9, 0.3);
-    return buffer.toGeometry();
+    const lodCounts = buffer.shuffleForLod(persona.seed ^ (stubbleOnly ? 0x5ab1e : 0xbea2d), LOD_FRACTIONS.facial);
+    const geo = buffer.toGeometry();
+    if (geo) geo.userData.lodCounts = lodCounts;
+    return geo;
 }
 
 // ============================================================ hair system
@@ -1958,6 +2020,20 @@ export class HairSystem {
         };
         this.capMaterial = createCapMaterial(deformUniforms, this.capUniforms);
         this.morph = null;
+        // Current quality tier, held in an object so per-speaker state capture
+        // and restore (which copies plain fields) never reverts a tier change.
+        this.lod = { tier: 'high' };
+    }
+
+    /** Quality tier ('high' | 'medium' | 'low'); takes effect next frame, no rebuild. */
+    setTier(tier) {
+        if (!HAIR_TIERS.includes(tier)) return false;
+        this.lod.tier = tier;
+        return true;
+    }
+
+    get tier() {
+        return this.lod.tier;
     }
 
     _configure(persona, skinUniforms) {
@@ -2183,6 +2259,22 @@ export class HairSystem {
                 else { u.uPixelScale.value = 2 / (p11 * h); u.uPixelOrtho.value = 0; }
                 this.material.uniformsNeedUpdate = true;
             }
+            // Level of detail: draw the tier's strand prefix, compensate width,
+            // sub-pixel fade and opacity (per groom, from its own base values).
+            const tier = self.lod.tier;
+            const comp = LOD_COMPENSATION[tier];
+            const lodCounts = this.geometry.userData.lodCounts;
+            if (lodCounts) {
+                const full = this.geometry.index.count;
+                this.geometry.setDrawRange(0, tier === 'high' ? full : lodCounts[tier] || full);
+                const b = this.userData.lodBase;
+                u.uHairWidth.value = b.width * comp.width;
+                u.uCovAlpha.value = b.cov * comp.cov;
+                u.uOpacityScale.value = Math.min(1, b.opacity * comp.opacity);
+            } else if (this.userData.capBase !== undefined) {
+                self.capUniforms.uCapStrength.value = Math.min(1, this.userData.capBase * comp.cap);
+                this.material.uniformsNeedUpdate = true;
+            }
             if (this.userData.morph && self.morph) self.morph.update(influences, renderer.info.render.frame);
         };
         const add = (geometry, mats, name, { cast = true, morphing = false, order = 0 } = {}) => {
@@ -2196,6 +2288,8 @@ export class HairSystem {
             mesh.renderOrder = order;
             mesh.userData.uniforms = mats.uniforms;
             mesh.userData.morph = morphing;
+            const u = mats.uniforms;
+            mesh.userData.lodBase = { width: u.uHairWidth.value, cov: u.uCovAlpha.value, opacity: u.uOpacityScale.value };
             mesh.onBeforeRender = onBefore;
             meshes.push(mesh);
         };
@@ -2206,6 +2300,7 @@ export class HairSystem {
             cap.frustumCulled = false;
             cap.renderOrder = 1;
             cap.userData.morph = true;
+            cap.userData.capBase = this.capUniforms.uCapStrength.value;
             cap.onBeforeRender = onBefore;
             meshes.push(cap);
         }

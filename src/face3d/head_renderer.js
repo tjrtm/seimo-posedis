@@ -17,7 +17,7 @@ import {
 } from './eye_mouth_materials.js';
 import { derivePersona } from './persona.js';
 import { sculptIdentity } from './sculpt.js';
-import { HairSystem } from './hair.js';
+import { HairSystem, HAIR_TIERS } from './hair.js';
 import { buildWardrobeSteps, buildGlasses, buildEarrings, measureNeck } from './wardrobe.js';
 import { createStudioEnvironment, createStudioLights, createBackdrop, fitBackdrop } from './studio.js';
 import { BroadcastPost } from './post.js';
@@ -27,6 +27,7 @@ const ASSET_BASE = (import.meta.env?.BASE_URL || '/') + 'legacy/face_assets/';
 const MAX_DPR = 2;
 const MAX_PIXELS = 2.6e6;
 const MIN_SCALE = 0.6;
+const HAIR_TIER_SCALE = 0.85;   // resolution kept above this until the hair tier is lowest
 
 function loadTexture(loader, url, { srgb = false, repeat = false } = {}) {
     return new Promise((resolve, reject) => {
@@ -116,6 +117,7 @@ export class HeadRenderer {
         this.textures = { skinMaps, skinMaps2, skinMaps3, skinNormal, skinMicro, backdrop: backdropTex };
 
         this._buildScene();
+        this._initHairTier();
         this._createDriver();
 
         this.container.innerHTML = '';
@@ -392,7 +394,8 @@ export class HeadRenderer {
             swapInMs: Math.round(this.lastSwapInMs || 0),
             frames: job.frames,
             stepMs: job.stepMs,
-            latencyMs: Math.round(now - (job.requested || job.started))
+            latencyMs: Math.round(now - (job.requested || job.started)),
+            hairTier: this.hair.tier
         };
         this.lastBuildMs = job.cpuMs;
         return dissolved;
@@ -934,17 +937,76 @@ export class HeadRenderer {
         }
     }
 
+    // Hair level of detail: initial tier from a quick capability guess
+    // (software / integrated / mobile GPUs start lower); _adaptQuality then
+    // moves it. window.__SEIMAS_HEAD3D_HAIR_TIER__ forces a tier (no adaptation).
+    _initHairTier() {
+        const forced = window.__SEIMAS_HEAD3D_HAIR_TIER__;
+        this._hairTierForced = HAIR_TIERS.includes(forced);
+        this._hairTierCalm = 0;
+        this.setHairTier(this._hairTierForced ? forced : this._guessHairTier());
+    }
+
+    _guessHairTier() {
+        let gpu = '';
+        try {
+            const gl = this.renderer.getContext();
+            const ext = gl.getExtension('WEBGL_debug_renderer_info');
+            gpu = String((ext && gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) || gl.getParameter(gl.RENDERER) || '').toLowerCase();
+        } catch (error) {
+            gpu = '';
+        }
+        const memory = navigator.deviceMemory || 8;
+        const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+        if (/swiftshader|llvmpipe|softpipe|software|basic render/.test(gpu) || memory <= 2) return 'low';
+        if (coarse || memory <= 4 || /intel|uhd|iris|mali|adreno|powervr|videocore/.test(gpu)) return 'medium';
+        if ((this.renderer.capabilities.maxSamples || 0) < 4) return 'medium';
+        return 'high';
+    }
+
+    /** Sets the hair quality tier ('high' | 'medium' | 'low'); no rebuild. */
+    setHairTier(tier) {
+        if (!this.hair || !this.hair.setTier(tier)) return false;
+        this.stats.hairTier = tier;
+        if (this.ready && this.paused) this.renderFrame(0);
+        return true;
+    }
+
     _adaptQuality(ms) {
         const s = this.stats;
         s.avgMs = s.avgMs * 0.95 + ms * 0.05;
         s.frames++;
         if (s.frames % 90 !== 0 || window.__SEIMAS_HEAD3D_FIXED_QUALITY__) return;
-        if (s.avgMs > 21 && this._scale > MIN_SCALE) {
-            this._scale = Math.max(MIN_SCALE, this._scale * 0.85);
-            this._resize();
-        } else if (s.avgMs < 18 && this._scale < 1) {   // keeping up with a 60 Hz display
-            this._scale = Math.min(1, this._scale * 1.1);
-            this._resize();
+        // Slow: resolution down to ~0.85 first, then hair tier, then the rest
+        // of the resolution range. Fast: the reverse; the hair tier only steps
+        // up after several calm checks (hysteresis).
+        const tierIdx = HAIR_TIERS.indexOf(this.hair.tier);
+        const canTier = !this._hairTierForced;
+        if (s.avgMs > 21) {
+            this._hairTierCalm = 0;
+            if (this._scale > HAIR_TIER_SCALE + 0.01) {
+                this._scale = Math.max(HAIR_TIER_SCALE, this._scale * 0.85);
+                this._resize();
+            } else if (canTier && tierIdx < HAIR_TIERS.length - 1) {
+                this.setHairTier(HAIR_TIERS[tierIdx + 1]);
+            } else if (this._scale > MIN_SCALE) {
+                this._scale = Math.max(MIN_SCALE, this._scale * 0.85);
+                this._resize();
+            }
+        } else if (s.avgMs < 18) {   // keeping up with a 60 Hz display
+            if (this._scale < HAIR_TIER_SCALE - 0.01) {
+                this._scale = Math.min(HAIR_TIER_SCALE, this._scale * 1.1);
+                this._resize();
+            } else if (canTier && tierIdx > 0) {
+                this._hairTierCalm = s.avgMs < 15.5 ? this._hairTierCalm + 1 : 0;
+                if (this._hairTierCalm >= 3) {
+                    this._hairTierCalm = 0;
+                    this.setHairTier(HAIR_TIERS[tierIdx - 1]);
+                }
+            } else if (this._scale < 1) {
+                this._scale = Math.min(1, this._scale * 1.1);
+                this._resize();
+            }
         }
     }
 

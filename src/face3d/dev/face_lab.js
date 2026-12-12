@@ -9,6 +9,8 @@ if (params.get('w')) stage.style.width = params.get('w') + 'px';
 if (params.get('h')) stage.style.height = params.get('h') + 'px';
 window.__SEIMAS_HEAD3D_CAPTURE__ = true;
 window.__SEIMAS_HEAD3D_FIXED_QUALITY__ = true;
+// Hair quality tier for reproducible shots: ?hair=high|medium|low (default high).
+window.__SEIMAS_HEAD3D_HAIR_TIER__ = params.get('hair') || 'high';
 
 const head = new HeadRenderer(stage, { language: 'lt', quality: Number(params.get('q') || 1) });
 
@@ -57,11 +59,16 @@ window.lab = {
         head.framing = top === undefined ? null : { top, bottom, orbit };
         head._frameCamera();
     },
+    // Switch the hair quality tier live (no rebuild); returns the active tier.
+    hairTier(tier) {
+        if (tier) head.setHairTier(tier);
+        return head.hair.tier;
+    },
     skinDebug(mode) {
         head.skinUniforms.uSkinDebug.value = mode;
     },
     stats() {
-        return { ...head.stats, driver: head.driverKind, scale: head._scale, build: head.lastBuildMs };
+        return { ...head.stats, driver: head.driverKind, scale: head._scale, build: head.lastBuildMs, hairTier: head.hair && head.hair.tier };
     }
 };
 window.lab.ready.catch(err => {

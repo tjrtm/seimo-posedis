@@ -39,8 +39,33 @@ function foldDistance(x, y, pts) {
 }
 
 // Nasolabial and marionette fold paths (metres, right side; mirrored).
+// Widths stay well above the mesh edge length (~2-3 mm here): narrower,
+// steeper folds alias into a jagged terminator once speech stretches the
+// cheek. The fine crease itself comes from the skin normal map.
 const NASOLABIAL = [[0.0175, -0.0045], [0.0235, -0.016], [0.0285, -0.03], [0.031, -0.044]];
 const MARIONETTE = [[0.0265, -0.038], [0.0275, -0.05], [0.0285, -0.063]];
+
+// The polyline shifted laterally (away from the midline) by `d`, averaging
+// segment normals at joints. The cheek mass overhanging a fold is a ridge
+// centred on this offset path: an unsigned distance keeps it continuous,
+// where gating it by the side of the fold left a step along the crease.
+function offsetPolyline(pts, d) {
+    const nrm = [];
+    for (let k = 0; k < pts.length - 1; k++) {
+        const ex = pts[k + 1][0] - pts[k][0], ey = pts[k + 1][1] - pts[k][1];
+        const l = Math.hypot(ex, ey);
+        let nx = ey / l, ny = -ex / l;
+        if (nx < 0) { nx = -nx; ny = -ny; }
+        nrm.push([nx, ny]);
+    }
+    return pts.map((p, k) => {
+        const a = nrm[Math.max(0, k - 1)], b = nrm[Math.min(nrm.length - 1, k)];
+        const nx = a[0] + b[0], ny = a[1] + b[1], l = Math.hypot(nx, ny);
+        return [p[0] + d * nx / l, p[1] + d * ny / l];
+    });
+}
+const NASOLABIAL_MASS = offsetPolyline(NASOLABIAL, 0.0072);
+const MARIONETTE_MASS = offsetPolyline(MARIONETTE, 0.0068);
 
 /**
  * Age-related soft-tissue changes (displacement in metres along the normal
@@ -49,17 +74,19 @@ const MARIONETTE = [[0.0265, -0.038], [0.0275, -0.05], [0.0285, -0.063]];
  * lateral brow descent, temple and sub-malar hollowing, thinner lips.
  */
 function ageDisplacement(x, y, z, age) {
-    if (age <= 0.01 || z < 0.04) return [0, 0];
+    if (age <= 0.01 || z < 0.0) return [0, 0];    // every term has decayed to ~0 by z = 0
     const ax = Math.abs(x);
     let normal = 0;
     let down = 0;
-    const [dn, sn] = foldDistance(ax, y, NASOLABIAL);
     const front = smoothstep(0.075, 0.095, z);
-    normal -= 0.0024 * age * Math.exp(-(dn * dn) / (2 * 0.0017 * 0.0017)) * front;
-    if (sn > 0) normal += 0.0034 * age * Math.exp(-((dn - 0.0055) ** 2) / (2 * 0.0045 * 0.0045)) * front;
-    const [dm, sm] = foldDistance(ax, y, MARIONETTE);
-    normal -= 0.001 * age * Math.exp(-(dm * dm) / (2 * 0.0026 * 0.0026)) * front;
-    if (sm > 0) normal += 0.0014 * age * Math.exp(-((dm - 0.0055) ** 2) / (2 * 0.0055 * 0.0055)) * front;
+    const [dn] = foldDistance(ax, y, NASOLABIAL);
+    const [dnm] = foldDistance(ax, y, NASOLABIAL_MASS);
+    normal -= 0.0017 * age * Math.exp(-(dn * dn) / (2 * 0.003 * 0.003)) * front;
+    normal += 0.0021 * age * Math.exp(-(dnm * dnm) / (2 * 0.005 * 0.005)) * front;
+    const [dm] = foldDistance(ax, y, MARIONETTE);
+    const [dmm] = foldDistance(ax, y, MARIONETTE_MASS);
+    normal -= 0.0008 * age * Math.exp(-(dm * dm) / (2 * 0.0032 * 0.0032)) * front;
+    normal += 0.001 * age * Math.exp(-(dmm * dmm) / (2 * 0.0055 * 0.0055)) * front;
     // Horizontal forehead furrows (three soft grooves, fading laterally).
     // Irregular spacing and a slight lateral curve, so they never read as a
     // regular washboard; the lowest groove is the strongest.

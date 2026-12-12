@@ -387,17 +387,25 @@ def build_heights(P, N, K, L, fields):
         age -= 0.025 * groove(d, 0.12) * smoothstep(4.9, 5.4, y) * smoothstep(7.2, 6.4, y) * front
 
     # Nasolabial folds (base shallow, deepens with age) and marionette lines.
+    # Distances are measured in the frontal (xy) projection: a 3D polyline
+    # dips in and out of the surface and broke the creases into segments.
+    pxy = P * np.array([1.0, 1.0, 0.0])
+    lower_front = smoothstep(7.5, 8.8, z) * front
+
+    def xy(pts):
+        return [(px, py, 0.0) for px, py, _pz in pts]
+
     for side in (-1, 1):
         fold = [(1.75 * side, -0.45, 10.9), (2.35 * side, -1.6, 10.6), (2.85 * side, -3.0, 10.1), (3.1 * side, -4.4, 9.6)]
-        d, _t = polyline_distance(P, fold)
-        base -= 0.06 * groove(d, 0.22)
-        age -= 0.11 * groove(d, 0.26) + 0.05 * groove(d - 0.3, 0.4)
+        d, _t = polyline_distance(pxy, xy(fold))
+        base -= 0.045 * groove(d, 0.38) * lower_front
+        age -= (0.1 * groove(d, 0.3) + 0.05 * groove(d - 0.3, 0.45)) * lower_front
         mari = [(2.65 * side, -3.8, 10.0), (2.75 * side, -5.0, 9.6), (2.85 * side, -6.3, 9.1)]
-        d2, _ = polyline_distance(P, mari)
-        age -= 0.05 * groove(d2, 0.24)
+        d2, _ = polyline_distance(pxy, xy(mari))
+        age -= 0.05 * groove(d2, 0.28) * lower_front
         # Mouth corner crease.
-        d3, _ = polyline_distance(P, [(2.45 * side, -3.45, 10.2), (2.75 * side, -3.6, 10.0)])
-        base -= 0.03 * groove(d3, 0.1)
+        d3, _ = polyline_distance(pxy, xy([(2.45 * side, -3.45, 10.2), (2.75 * side, -3.6, 10.0)]))
+        base -= 0.02 * groove(d3, 0.16) * lower_front
 
     # Mentolabial sulcus (always) and chin dimpling (age).
     base -= 0.07 * groove(y + 5.55 + 0.15 * (x / 2.0) ** 2, 0.28) * smoothstep(2.4, 1.2, np.abs(x)) * front
