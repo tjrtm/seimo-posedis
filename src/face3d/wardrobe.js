@@ -670,15 +670,15 @@ export function buildWardrobe(persona, neck, deformUniforms, options = {}) {
             ? options.skinColor.clone()
             : new THREE.Color(persona.skin.base[0] * 0.8, persona.skin.base[1] * 0.72, persona.skin.base[2] * 0.68);
         const chestMat = ownMaterial(new THREE.MeshPhysicalMaterial({
-            color: sc.multiplyScalar(0.8), roughness: 0.5, sheen: 0.25, sheenColor: new THREE.Color(0.35, 0.22, 0.18),
+            color: sc.multiplyScalar(1.0), roughness: 0.5, sheen: 0.25, sheenColor: new THREE.Color(0.35, 0.22, 0.18),
             specularIntensity: 0.35, envMapIntensity: 0.55, vertexColors: true
         }));
         const vDepth = top === 'blouse' ? -0.225 : -0.2;
         add(fixWinding(gridGeometry(22, 30, (u, v, p) => {
-            const y = -0.13 - u * 0.12;
+            const y = -0.15 - u * 0.1;
             const phi = (v - 0.5) * 2.4;
-            // Stay just inside the baked neck where it exists (no visible seam).
-            torso.point(y, phi, -0.0014 - 0.0035 * smoothstep(-0.172, -0.14, y), p);
+            // Stay well inside the baked neck where it exists (no visible seam).
+            torso.point(y, phi, -0.0014 - 0.0065 * smoothstep(-0.182, -0.152, y), p);
             // Sternal notch and collarbone hint as AO.
             const x = p.x - cx;
             const notch = gauss(x / 0.012, 1) * gauss((y + 0.165) / 0.012, 1);

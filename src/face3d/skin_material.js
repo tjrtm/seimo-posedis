@@ -193,7 +193,10 @@ vec3 skinChromophores(float mel, float hbO, float hbD, float car) {
     const vec3 sHbO = vec3(0.05, 1.0, 0.7);
     const vec3 sHbD = vec3(0.32, 0.72, 0.42);
     const vec3 sCar = vec3(0.0, 0.1, 1.0);
-    return dermis * exp(-(mel * sMel + hbO * sHbO + hbD * sHbD + car * sCar));
+    // dense eumelanin (tanned / olive skin) absorbs more evenly across the
+    // spectrum; without this, darker tones drift towards saturated orange.
+    vec3 sMelEff = mix(sMel, vec3(0.46, 0.58, 0.72), smoothstep(0.65, 1.5, mel) * 0.7);
+    return dermis * exp(-(mel * sMelEff + hbO * sHbO + hbD * sHbD + car * sCar));
 }
 
 vec3 skinLut(float nl, float curv) {

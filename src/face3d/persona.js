@@ -104,7 +104,11 @@ export function chromophoreRgb(mel, hb, car) {
     const sMel = [0.32, 0.53, 0.82];
     const sHb = [0.05, 1.0, 0.7];
     const sCar = [0.0, 0.1, 1.0];
-    return dermis.map((d, i) => d * Math.exp(-(mel * sMel[i] + hb * 0.95 * sHb[i] + 0.04 * 0.6 + car * sCar[i])));
+    const sDense = [0.46, 0.58, 0.72];
+    const t = Math.min(1, Math.max(0, (mel - 0.65) / 0.85));
+    const k = t * t * (3 - 2 * t) * 0.7;
+    return dermis.map((d, i) => d * Math.exp(-(mel * (sMel[i] + (sDense[i] - sMel[i]) * k)
+        + hb * 0.95 * sHb[i] + 0.04 * 0.6 + car * sCar[i])));
 }
 
 // Natural skin tone for the regional population: mostly fair, with neutral
@@ -117,9 +121,11 @@ function deriveSkinTone(rng, female, ageT) {
     let melanin = 0.58 * Math.exp(0.2 * g());
     if (rng() < 0.05) melanin = 0.9 + rng() * 0.6;                 // olive / tanned minority
     melanin = Math.max(0.32, Math.min(1.6, melanin * (female ? 0.95 : 1.0)));
-    const hemoglobin = Math.max(0.22, Math.min(0.42, 0.29 + 0.03 * g() + ageT * 0.03 + (female ? -0.012 : 0.015)));
-    const olive = Math.max(0, (melanin - 0.7) * 0.2);
-    const carotene = Math.max(0.02, Math.min(0.25, 0.045 + Math.abs(g()) * 0.03 + olive));
+    // Darker (olive) skin reads less red and less yellow than the pure melanin
+    // curve suggests, so damp haemoglobin and carotene as melanin rises.
+    const olive = Math.max(0, Math.min(0.6, (melanin - 0.7) * 0.8));
+    const hemoglobin = Math.max(0.18, Math.min(0.42, (0.29 + 0.03 * g() + ageT * 0.03 + (female ? -0.012 : 0.015)) * (1 - olive * 0.35)));
+    const carotene = Math.max(0.0, Math.min(0.12, (0.045 + Math.abs(g()) * 0.03) * (1 - olive)));
     const freckled = rng() < 0.12 && melanin < 0.6;
     const spots = Math.min(0.95, (freckled ? 0.5 + rng() * 0.4 : 0.1 + rng() * 0.15) + ageT * 0.3);
     return { melanin, hemoglobin, carotene, spots, spotOffset: [rng(), rng()] };
