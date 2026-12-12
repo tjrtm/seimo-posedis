@@ -3749,6 +3749,7 @@ IMPORTANT: Produce 50-60 events and respond ONLY with JSON.
             </div>
         `;
         
+        this.speakerStrapToken = (this.speakerStrapToken || 0) + 1;   // drop pending lower-third swaps
         this.speakerName.textContent = 'Laukiama posėdžio pradžios';
         this.speakerTitle.textContent = '';
         this.speakerParty.textContent = '';
@@ -3992,43 +3993,66 @@ IMPORTANT: Produce 50-60 events and respond ONLY with JSON.
             this.livePlaybackBusy = true;
         }
 
-        // Update speaker info
-        this.speakerName.textContent = event.speaker;
-        this.speakerTitle.textContent = event.title || '';
-        this.speakerParty.textContent = event.party || '';
-        this.currentSpeech.textContent = event.text;
-        const representationLabel = document.getElementById('stageRepresentationLabel');
-        if (representationLabel) {
-            representationLabel.textContent = 'Sintetinis avataras';
-            representationLabel.title = 'Stilizuotas dirbtinis personažas; neatvaizduoja tikro žmogaus. / Stylized synthetic avatar; does not depict a real person.';
-            representationLabel.hidden = false;
-        }
+        // Lower third (name, title, party, caption). With the 3D head it is
+        // swapped when the new face appears (mid-dissolve), so name and face
+        // always change together; only the latest speaker request applies.
+        const strapToken = this.speakerStrapToken = (this.speakerStrapToken || 0) + 1;
+        const applyStrap = () => {
+            if (strapToken !== this.speakerStrapToken) return;
+            this.speakerName.textContent = event.speaker;
+            this.speakerTitle.textContent = event.title || '';
+            this.speakerParty.textContent = event.party || '';
+            this.currentSpeech.textContent = event.text;
+            const representationLabel = document.getElementById('stageRepresentationLabel');
+            if (representationLabel) {
+                representationLabel.textContent = 'Sintetinis avataras';
+                representationLabel.title = 'Stilizuotas dirbtinis personažas; neatvaizduoja tikro žmogaus. / Stylized synthetic avatar; does not depict a real person.';
+                representationLabel.hidden = false;
+            }
+            this.updatePartyColor(event.party);
+        };
 
         // Switch the talking-head portrait to the current speaker.
         if (this.animatedFace && typeof this.animatedFace.setSpeaker === 'function') {
-            const persona = (this.seimasMembers || []).find(member => member && member.name === event.speaker) || {};
-            this.animatedFace.setSpeaker({
-                name: event.speaker,
-                party: event.party,
-                title: event.title,
-                gender: this.genderForSpeaker(event.speaker),
-                personality: persona.personality,
-                tone: persona.tone
-            });
+            const info = this.faceInfoForEvent(event);
+            if (this.animatedFace.supportsSpeakerSync) {
+                this.animatedFace.setSpeaker(info, { onShown: applyStrap });
+                // Safety net only: the head always reports (or is superseded).
+                setTimeout(applyStrap, 10000);
+            } else {
+                this.animatedFace.setSpeaker(info);
+                applyStrap();
+            }
+            // Let the head pre-build the next speaker in idle frames.
+            const next = this.events?.[eventIndex + 1];
+            if (next && next.speaker && next.speaker !== event.speaker && typeof this.animatedFace.prepareSpeaker === 'function') {
+                this.animatedFace.prepareSpeaker(this.faceInfoForEvent(next));
+            }
             // Without TTS audio, animate the mouth from the text alone.
             if (!this.textToSpeechEnabled && !this.streamLiveFromTTS && this.isPlaying
                 && typeof this.animatedFace.speak === 'function' && event.text) {
                 this.animatedFace.speak(event.text, this.speedMultiplier || 1);
             }
+        } else {
+            applyStrap();
         }
 
         // Add live update (with per-message audio download when available)
         this.addLiveUpdate(event.timestamp, event.update, eventIndex);
 
-        // Update party color
-        this.updatePartyColor(event.party);
-
         this.playAudioForEvent(eventIndex, event);
+    }
+
+    faceInfoForEvent(event) {
+        const persona = (this.seimasMembers || []).find(member => member && member.name === event.speaker) || {};
+        return {
+            name: event.speaker,
+            party: event.party,
+            title: event.title,
+            gender: this.genderForSpeaker(event.speaker),
+            personality: persona.personality,
+            tone: persona.tone
+        };
     }
 
     playAudioForEvent(eventIndex, event) {

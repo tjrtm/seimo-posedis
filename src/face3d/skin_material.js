@@ -182,6 +182,7 @@ float skinCurv;
 float skinThin;
 float skinAo;
 float skinMicroFade;
+float skinNeckEdge;
 vec3 skinAlbedo;
 
 // Two-layer chromophore reflectance. Absorption spectra reduced to RGB
@@ -244,7 +245,7 @@ void RE_Direct_Skin( const in IncidentLight directLight, const in vec3 geometryP
     // Back/rim lights cast no shadow maps: the head would hide them from
     // surfaces facing the camera, so they only graze silhouettes.
     float behind = saturate( -dot( L, geometryViewDir ) * 2.5 );
-    float rimAtt = mix( 1.0, pow( 1.0 - dotNV, 2.0 ), behind );
+    float rimAtt = mix( 1.0, smoothstep( 0.5, 0.06, dotNV ), behind );
     specOcc *= rimAtt;
     reflectedLight.directSpecular += directLight.color * dotNL * F * spec * specOcc * ( 1.0 - skinInterior );
     #ifdef USE_SHEEN
@@ -258,7 +259,7 @@ void RE_Direct_Skin( const in IncidentLight directLight, const in vec3 geometryP
 
     // Thin-tissue transmission (back/rim light through ears and nostrils).
     vec3 Lt = normalize( L + skinSmoothNormal * 0.35 );
-    float back = pow( saturate( dot( geometryViewDir, -Lt ) ), 3.0 ) * 0.8 + saturate( -nlR ) * 0.25;
+    float back = pow( saturate( dot( geometryViewDir, -Lt ) ), 3.0 ) * 0.8 + saturate( -nlR ) * 0.08;
     vec3 transTint = skinAlbedo * vec3( 1.0, 0.32, 0.22 );
     reflectedLight.directDiffuse += directLight.color * back * skinThin * uTranslucency * transTint * 0.38;
 }
@@ -278,6 +279,12 @@ const SKIN_ALBEDO = /* glsl */`
 vec4 maps = texture2D( tSkinMaps, vUv );
 vec4 maps2 = texture2D( tSkinMaps2, vUv );
 vec4 maps3 = texture2D( tSkinMaps3, vUv );
+// Lower neck edge: fade to the constants the chest-skin material uses so the
+// neckline meets the wardrobe chest mesh without a tone or AO step.
+skinNeckEdge = smoothstep( -0.1, -0.148, vRest.y ) * ( floor( vPart + 0.5 ) == 0.0 ? 1.0 : 0.0 );
+maps.r = mix( maps.r, 0.193, skinNeckEdge );
+maps2.a = mix( maps2.a, 0.588, skinNeckEdge );
+maps3.r = mix( maps3.r, 0.373, skinNeckEdge );
 vec2 microUv = vUv * vec2( 2.0, 1.0 ) * uMicroScale;
 vec4 micro = texture2D( tSkinMicro, microUv );
 // Fade sub-pixel pores (they would only sparkle); their effect moves into roughness.
@@ -327,7 +334,10 @@ albedo *= 1.0 + 0.03 * lips * ( 1.0 - lips ) * 4.0;
 // Fine pore cavities trap light; mm-scale tonal unevenness.
 albedo *= 1.0 - skinCavity * 0.1 * skinMicroFade;
 float tone = texture2D( tSkinMicro, microUv * 0.21 + 0.71 ).a - 0.5;
-albedo *= 1.0 + tone * 0.07 * ( 1.0 - lips );
+// Centimetre-scale unevenness (sun damage, capillaries) grows with age and
+// stays visible at medium-shot distance where pores are filtered out.
+float toneCm = texture2D( tSkinMicro, microUv * 0.061 + 0.29 ).a - 0.5;
+albedo *= 1.0 + tone * 0.1 * ( 1.0 - lips ) + toneCm * ( 0.07 + 0.08 * uAge ) * ( 1.0 - lips );
 // Optional subtle lip colour (makeup) on top of the natural vermilion.
 albedo = mix( albedo, uLipColor, lips * uMakeup * 0.18 );
 
@@ -357,7 +367,7 @@ albedo = mix( albedo, uHairColor * ( 0.75 + 0.5 * scalpNoise ), clamp( scalp, 0.
 vec3 mucosa = mix( albedo * vec3( 0.86, 0.62, 0.6 ), vec3( 0.26, 0.1, 0.095 ), mouthDepth );
 albedo = mix( albedo, mucosa, mouthSocket * 0.9 );
 albedo *= 1.0 - mouthSocket * mouthDepth * 0.75;
-albedo = mix( albedo, albedo * vec3( 0.75, 0.55, 0.55 ), eyeSocket );
+albedo = mix( albedo, albedo * vec3( 0.7, 0.6, 0.58 ), eyeSocket );
 
 skinAlbedo = albedo;
 diffuseColor.rgb = albedo;
@@ -378,6 +388,8 @@ roughnessFactor = mix( roughnessFactor, 0.28, max( mouthSocket, eyeSocket ) );
 // Pores: cavities rougher; mip-filtered micro relief adds roughness.
 roughnessFactor += skinCavity * 0.08 * skinMicroFade + uMicroStrength * ( 0.03 + 0.1 * ( 1.0 - skinMicroFade ) );
 roughnessFactor += uAge * 0.04;
+// Patchy oil / dryness breaks the highlight up at medium distance.
+roughnessFactor *= 1.0 + toneCm * 0.35 - tone * 0.2;
 roughnessFactor = clamp( roughnessFactor, 0.22, 0.9 );
 `;
 
@@ -408,7 +420,7 @@ skinMidNormal = normal;
     float hR = texture2D( tSkinNormal, vUv + vec2( texel.x, 0.0 ) ).a;
     float hD = texture2D( tSkinNormal, vUv - vec2( 0.0, texel.y ) ).a;
     float hU = texture2D( tSkinNormal, vUv + vec2( 0.0, texel.y ) ).a;
-    vec2 wrinkleGrad = vec2( hR - hL, hU - hD ) * 4.0 * uAge;
+    vec2 wrinkleGrad = vec2( hR - hL, hU - hD ) * 5.0 * uAge;
     vec2 nMicro = micro.xy * 2.0 - 1.0;
     // Pore visibility by region: strong on nose/cheeks, weak on lids and lips.
     float poreMask = ( 0.45 + 0.6 * skinOil + 0.25 * maps.r ) * ( 1.0 - 0.85 * skinLips ) * ( 1.0 - 0.9 * smoothstep( 0.1, 0.5, skinPeri ) );
@@ -417,13 +429,23 @@ skinMidNormal = normal;
     vec2 nMicro2 = texture2D( tSkinMicro, mat2( 0.8, 0.6, -0.6, 0.8 ) * microUv * 2.3 + 0.17 ).xy * 2.0 - 1.0;
     // Mid-frequency relief (1-3 mm skin texture), visible at broadcast distance.
     vec2 nMeso = texture2D( tSkinMicro, mat2( 0.6, -0.8, 0.8, 0.6 ) * microUv * 0.31 + 0.53 ).xy * 2.0 - 1.0;
-    vec2 detail = nMacro - wrinkleGrad + nMeso * ( 0.14 + 0.1 * uAge ) * poreMask * ( 1.0 - skinInterior );
+    vec2 detail = nMacro - wrinkleGrad + nMeso * ( 0.18 + 0.14 * uAge ) * poreMask * ( 1.0 - skinInterior );
     vec2 xy = detail + ( nMicro + nMicro2 * 0.5 ) * microAmt;
     normal = normalize( tbn * vec3( xy, 1.0 ) );
     // Scattering normals: red sees only the macro shape, green half the folds.
     skinSmoothNormal = normalize( tbn * vec3( nMacro * 0.5 - wrinkleGrad * 0.2, 1.0 ) );
     skinMidNormal = normalize( tbn * vec3( detail * 0.8 + nMicro * microAmt * 0.25, 1.0 ) );
-    skinAo = macro.b;
+    skinAo = mix( macro.b, 1.0, skinNeckEdge );
+    // The neck mesh ends facing slightly down while the chest below faces
+    // up: bend the last few centimetres towards the chest orientation so
+    // shading under a high key light stays continuous across the neckline.
+    if ( skinNeckEdge > 0.0 ) {
+        vec3 upV = normalize( ( viewMatrix * vec4( 0.0, 1.0, 0.0, 0.0 ) ).xyz );
+        float tilt = skinNeckEdge * skinNeckEdge * 0.55;
+        normal = normalize( normal + upV * tilt );
+        skinSmoothNormal = normalize( skinSmoothNormal + upV * tilt );
+        skinMidNormal = normalize( skinMidNormal + upV * tilt );
+    }
 }
 `;
 
@@ -481,6 +503,133 @@ export function createSkinMaterial(textures, deformUniforms) {
             }
         }
     });
+    material.userData.skinUniforms = uniforms;
+    return material;
+}
+
+// ---- Chest / neckline skin (wardrobe 'chest-skin' mesh).
+// Its UVs are cylindrical in metres (not head UVs), so it uses the same tone
+// model and lighting as the head with the head maps replaced by the values
+// they take at the bottom of the neck (flush 0.19, melanin modulation 0.37,
+// mottle 0.59), and tiling pore detail only. The head shader blends towards
+// the same constants near its lower edge, so the two meet without a seam.
+const CHEST_VERTEX_PARS = /* glsl */`
+varying float vPart;
+varying vec3 vRest;
+`;
+const CHEST_VERTEX_POST = /* glsl */`
+vPart = 0.0;
+vRest = position;
+`;
+
+const CHEST_ALBEDO = /* glsl */`
+vec2 microUv = vUv * 58.0;
+vec4 micro = texture2D( tSkinMicro, microUv );
+float footprint = length( fwidth( microUv ) ) * 512.0;
+skinMicroFade = 1.0 / ( 1.0 + max( footprint - 0.8, 0.0 ) * 0.9 );
+skinCavity = clamp( ( micro.a - 0.5 ) * 1.6, 0.0, 1.0 );
+skinInterior = 0.0;
+skinCurv = 0.12;
+skinThin = 0.0;
+#ifdef USE_COLOR
+    skinAo = vColor.r;
+#else
+    skinAo = 1.0;
+#endif
+// Broad, low-contrast tone variation (no head-map blotches).
+float mott = 0.09 + ( texture2D( tSkinMicro, vUv * 1.3 + 0.41 ).a - 0.5 ) * 0.35;
+float mott2 = ( texture2D( tSkinMicro, vUv * 4.1 + 0.13 ).a - 0.5 ) * 0.5;
+float spotField = texture2D( tSkinMicro, microUv * 0.43 + uSpotOffset ).b;
+float spotThr = 1.0 - uSpotAmount * 0.12;
+float spot = smoothstep( spotThr, spotThr + 0.25, spotField );
+float mel = uMelanin * ( 0.886 + mott * uMottle * 0.35 ) + spot * ( 0.06 + uMelanin * 0.2 );
+float hbO = uHemoglobin * ( 0.64 + 0.193 * uRedness * 0.42 + mott2 * 0.45 + mott * 0.3 );
+vec3 albedo = skinChromophores( mel, hbO, 0.04, uCarotene );
+albedo *= 1.0 - skinCavity * 0.1 * skinMicroFade;
+float tone = texture2D( tSkinMicro, microUv * 0.21 + 0.71 ).a - 0.5;
+albedo *= 1.0 + tone * 0.07;
+skinAlbedo = albedo;
+diffuseColor.rgb = albedo;
+`;
+
+const CHEST_ROUGHNESS = /* glsl */`
+float roughnessFactor = roughness;
+roughnessFactor += skinCavity * 0.08 * skinMicroFade + uMicroStrength * ( 0.03 + 0.1 * ( 1.0 - skinMicroFade ) );
+roughnessFactor += uAge * 0.04;
+roughnessFactor = clamp( roughnessFactor, 0.22, 0.9 );
+`;
+
+const CHEST_NORMAL = /* glsl */`
+skinSmoothNormal = normal;
+skinMidNormal = normal;
+{
+    vec3 q0 = dFdx( - vViewPosition );
+    vec3 q1 = dFdy( - vViewPosition );
+    vec2 st0 = dFdx( vUv );
+    vec2 st1 = dFdy( vUv );
+    vec3 N = normal;
+    vec3 q1perp = cross( q1, N );
+    vec3 q0perp = cross( N, q0 );
+    vec3 T = q1perp * st0.x + q0perp * st1.x;
+    vec3 B = q1perp * st0.y + q0perp * st1.y;
+    float det = max( dot( T, T ), dot( B, B ) );
+    float scale = ( det == 0.0 ) ? 0.0 : inversesqrt( det );
+    mat3 tbn = mat3( T * scale, B * scale, N );
+    vec2 nMicro = micro.xy * 2.0 - 1.0;
+    vec2 nMicro2 = texture2D( tSkinMicro, mat2( 0.8, 0.6, -0.6, 0.8 ) * microUv * 2.3 + 0.17 ).xy * 2.0 - 1.0;
+    vec2 nMeso = texture2D( tSkinMicro, mat2( 0.6, -0.8, 0.8, 0.6 ) * microUv * 0.31 + 0.53 ).xy * 2.0 - 1.0;
+    float microAmt = uMicroStrength * 0.55 * skinMicroFade;
+    vec2 xy = nMeso * ( 0.08 + 0.06 * uAge ) + ( nMicro + nMicro2 * 0.5 ) * microAmt;
+    normal = normalize( tbn * vec3( xy, 1.0 ) );
+    skinMidNormal = normalize( tbn * vec3( xy * 0.5, 1.0 ) );
+}
+`;
+
+/**
+ * Skin material for the wardrobe's open-neckline chest mesh
+ * (pass as buildWardrobe options.chestMaterial). Shares the head's skin
+ * uniforms when `sharedUniforms` (head material.userData.skinUniforms) is
+ * given, so it follows every applySkinPersona call on the head; otherwise it
+ * owns uniforms and `persona` (if given) is applied. Re-apply a persona later
+ * with applySkinPersona(material.userData.skinUniforms, persona). The caller
+ * owns and disposes the material.
+ */
+export function createChestSkinMaterial(textures, persona = null, sharedUniforms = null) {
+    const uniforms = sharedUniforms || createSkinUniforms(textures);
+    if (!sharedUniforms && persona) applySkinPersona(uniforms, persona);
+    const material = new THREE.MeshPhysicalMaterial({
+        color: 0xffffff,
+        roughness: 0.48,
+        metalness: 0,
+        specularIntensity: 0.9,
+        specularColor: new THREE.Color(1, 1, 1),
+        ior: 1.4,
+        sheen: 0.06,
+        sheenRoughness: 0.7,
+        sheenColor: new THREE.Color(0.32, 0.24, 0.21),
+        envMapIntensity: 0.85,
+        vertexColors: true
+    });
+    material.defines = { USE_UV: '' };
+    material.onBeforeCompile = shader => {
+        Object.assign(shader.uniforms, uniforms);
+        shader.vertexShader = shader.vertexShader
+            .replace('#include <common>', '#include <common>\n' + CHEST_VERTEX_PARS)
+            .replace('#include <begin_vertex>', '#include <begin_vertex>\n' + CHEST_VERTEX_POST);
+        let fs = shader.fragmentShader
+            .replace('#include <common>', '#include <common>\n' + SKIN_FRAGMENT_PARS)
+            .replace('#include <lights_physical_pars_fragment>', SKIN_DIRECT)
+            .replace('#include <color_fragment>', CHEST_ALBEDO)
+            .replace('#include <roughnessmap_fragment>', CHEST_ROUGHNESS)
+            .replace('#include <normal_fragment_maps>', CHEST_NORMAL)
+            .replace('#include <aomap_fragment>', SKIN_AO);
+        const chunk = THREE.ShaderChunk.lights_fragment_begin;
+        if (chunk.includes(SKIN_SHADOW_SEARCH)) {
+            fs = fs.replace('#include <lights_fragment_begin>', chunk.replace(SKIN_SHADOW_SEARCH, SKIN_SHADOW_REPLACE));
+        }
+        shader.fragmentShader = fs;
+    };
+    material.customProgramCacheKey = () => 'seimas-chest-skin';
     material.userData.skinUniforms = uniforms;
     return material;
 }

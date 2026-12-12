@@ -12,7 +12,10 @@
  *
  * Public API (same as RealisticFace):
  *   new SeimasTalkingHead('chambersView')
- *   .setSpeaker({ name, party, title, gender, personality, tone })
+ *   .setSpeaker({ name, party, title, gender, personality, tone }, { onShown })
+ *        onShown(info) fires when the new face is on screen (mid-dissolve in
+ *        3D, immediately for the 2D faces) so the lower third can follow.
+ *   .prepareSpeaker(info)                  (hint: pre-build the next speaker)
  *   .syncWithAudioElement(audioEl, text)   .detachExternalAudio()
  *   .speak(text, rate) → Promise            .setRate(rate)
  *   .setLanguage('lt' | 'en')              .stop()   .destroy()
@@ -54,6 +57,8 @@ class SeimasTalkingHead {
         this.container = typeof containerId === 'string' ? document.getElementById(containerId) : containerId;
         if (!this.container) throw new Error('SeimasTalkingHead: container not found: ' + containerId);
         this.kind = 'loading';          // 'loading' | '3d' | 'fallback' | 'none'
+        this.supportsSpeakerSync = true;  // setSpeaker(info, { onShown }) is honoured
+        this._shown = null;             // latest onShown not yet delivered
         this.impl = null;
         this.destroyed = false;
         // Recorded state replayed into whichever implementation ends up active.
@@ -99,7 +104,7 @@ class SeimasTalkingHead {
             if (this.destroyed) return;
             renderer = new HeadRenderer(this.container, { language: this.state.language });
             renderer.onFatal = error => this._useFallback(error);
-            if (this.state.speaker) renderer.setSpeaker(this.state.speaker);
+            if (this.state.speaker) renderer.setSpeaker(this.state.speaker, { onShown: this._takeShown() });
             renderer.setRate(this.state.rate);
             await renderer.init();
             if (this.destroyed) {
@@ -133,6 +138,7 @@ class SeimasTalkingHead {
         }
         this._clearLoading();
         this.container.innerHTML = '';
+        this._flushShown();
         const candidates = [window.RealisticFace, window.AnimatedFace].filter(c => typeof c === 'function');
         for (const Face of candidates) {
             try {
@@ -176,9 +182,37 @@ class SeimasTalkingHead {
         return undefined;
     }
 
-    setSpeaker(info) {
+    setSpeaker(info, { onShown = null } = {}) {
         this.state.speaker = info ? Object.assign({}, info) : null;
+        this._shown = onShown ? { cb: onShown, info } : null;
+        if (this.kind === '3d' && this.impl) {
+            this.impl.setSpeaker(info, { onShown: this._takeShown() });
+            return;
+        }
         this._call('setSpeaker', info);
+        // 2D faces switch instantly; while the 3D renderer is still loading the
+        // placeholder shows no face, so the caption need not wait either.
+        this._flushShown();
+    }
+
+    prepareSpeaker(info) {
+        if (this.kind === '3d' && this.impl && typeof this.impl.prepareSpeaker === 'function') this.impl.prepareSpeaker(info);
+    }
+
+    // Wraps the pending onShown so only the latest request is ever delivered.
+    _takeShown() {
+        const entry = this._shown;
+        if (!entry) return null;
+        return () => {
+            if (this._shown !== entry) return;
+            this._shown = null;
+            try { entry.cb(entry.info); } catch (error) { console.warn('Seimas talking head: onShown failed', error); }
+        };
+    }
+
+    _flushShown() {
+        const deliver = this._takeShown();
+        if (deliver) deliver();
     }
 
     syncWithAudioElement(audioElement, text) {
@@ -217,6 +251,7 @@ class SeimasTalkingHead {
     destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
+        this._flushShown();
         this._clearLoading();
         this._call('destroy');
         this.impl = null;

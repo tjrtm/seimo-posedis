@@ -55,24 +55,31 @@ function ageDisplacement(x, y, z, age) {
     let down = 0;
     const [dn, sn] = foldDistance(ax, y, NASOLABIAL);
     const front = smoothstep(0.075, 0.095, z);
-    normal -= 0.0016 * age * Math.exp(-(dn * dn) / (2 * 0.0018 * 0.0018)) * front;
-    if (sn > 0) normal += 0.0024 * age * Math.exp(-((dn - 0.0055) ** 2) / (2 * 0.0045 * 0.0045)) * front;
+    normal -= 0.0024 * age * Math.exp(-(dn * dn) / (2 * 0.0017 * 0.0017)) * front;
+    if (sn > 0) normal += 0.0034 * age * Math.exp(-((dn - 0.0055) ** 2) / (2 * 0.0045 * 0.0045)) * front;
     const [dm, sm] = foldDistance(ax, y, MARIONETTE);
-    normal -= 0.0011 * age * Math.exp(-(dm * dm) / (2 * 0.0018 * 0.0018)) * front;
-    if (sm > 0) normal += 0.0012 * age * Math.exp(-((dm - 0.005) ** 2) / (2 * 0.005 * 0.005)) * front;
+    normal -= 0.001 * age * Math.exp(-(dm * dm) / (2 * 0.0026 * 0.0026)) * front;
+    if (sm > 0) normal += 0.0014 * age * Math.exp(-((dm - 0.0055) ** 2) / (2 * 0.0055 * 0.0055)) * front;
+    // Horizontal forehead furrows (three soft grooves, fading laterally).
+    // Irregular spacing and a slight lateral curve, so they never read as a
+    // regular washboard; the lowest groove is the strongest.
+    const fore = smoothstep(0.058, 0.066, y) * (1 - smoothstep(0.084, 0.094, y)) * (1 - smoothstep(0.03, 0.048, ax));
+    const fy = y - 0.0025 * Math.sin(ax * 70 + 0.8) - (ax * ax) * 2.2;
+    const furrow = Math.pow(0.5 + 0.5 * Math.cos((fy - 0.067) * 2 * Math.PI / (0.0105 + 0.002 * Math.sin(ax * 45))), 4);
+    normal -= 0.0003 * age * fore * furrow * (1.3 - smoothstep(0.065, 0.088, y) * 0.6);
     // Lower-lid bag and tear trough below it.
-    normal += 0.0012 * age * gauss3(ax, y, z, 0.03, 0.0245, 0.092, 0.0055);
-    normal -= 0.0009 * age * gauss3(ax, y, z, 0.026, 0.0175, 0.095, 0.004);
+    normal += 0.0015 * age * gauss3(ax, y, z, 0.03, 0.0245, 0.092, 0.0055);
+    normal -= 0.0012 * age * gauss3(ax, y, z, 0.026, 0.0175, 0.095, 0.004);
     // Upper-lid hooding / lateral brow ptosis.
     down += 0.0017 * age * gauss3(ax, y, z, 0.037, 0.047, 0.09, 0.008);
     normal += 0.0006 * age * gauss3(ax, y, z, 0.035, 0.044, 0.09, 0.006);
     // Temple and sub-malar hollowing.
-    normal -= 0.0014 * age * gauss3(ax, y, z, 0.058, 0.045, 0.06, 0.012);
-    normal -= 0.0011 * age * gauss3(ax, y, z, 0.043, -0.012, 0.085, 0.009);
+    normal -= 0.0018 * age * gauss3(ax, y, z, 0.058, 0.045, 0.06, 0.012);
+    normal -= 0.0015 * age * gauss3(ax, y, z, 0.043, -0.012, 0.085, 0.009);
     // Thinner lips (vermilion recedes a little).
     normal -= 0.0006 * age * gauss3(ax, y, z, 0.0, -0.033, 0.112, 0.008);
     // Jowl descent along the jawline.
-    down += 0.0022 * age * gauss3(ax, y, z, 0.045, -0.06, 0.075, 0.014);
+    down += 0.0026 * age * gauss3(ax, y, z, 0.045, -0.06, 0.075, 0.014);
     return [normal, down];
 }
 
@@ -108,6 +115,18 @@ export function sculptIdentity(positions, normals, ranges, persona) {
                 const ageAmt = Math.max(0, (age - 0.15) / 0.85);
                 const [an, ad] = ageDisplacement(x, y, z, ageAmt);
                 x += nx * an; y += ny * an - ad; z += nz * an;
+            }
+            // Bone definition: leaner faces show the zygomatic arch, a hollow
+            // below it and a crisper mandibular angle; fuller faces soften all.
+            if (i < ranges.face[1]) {
+                const lean = Math.max(-0.6, Math.min(1, (0.55 - b.fullness) * 1.6 + age * 0.35));
+                const ax = Math.abs(x);
+                const zyg = gauss3(ax, y, z, 0.05, 0.014, 0.075, 0.011);
+                const hollow = gauss3(ax, y, z, 0.046, -0.018, 0.08, 0.01);
+                const gonion = gauss3(ax, y, z, 0.06, -0.058, 0.03, 0.012);
+                const bone = (0.0016 * zyg - 0.0016 * hollow + 0.0013 * gonion * (female ? 0.5 : 1)) * lean
+                    + (b.jaw * 0.0008 * gonion);
+                x += nx * bone; y += ny * bone; z += nz * bone;
             }
             // Brow ridge prominence (dimorphism).
             const ridge = gauss3(x, y, z, 0.028, 0.058, 0.1, 0.016) + gauss3(x, y, z, -0.028, 0.058, 0.1, 0.016)

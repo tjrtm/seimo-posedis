@@ -256,7 +256,8 @@ export function derivePersona(info = {}) {
     const personaText = `${info.personality || ''} ${info.tone || ''} ${info.title || ''}`
         .toLocaleLowerCase('lt-LT').normalize('NFD').replace(/[̀-ͯ]/g, '');
 
-    const age = Math.round(30 + Math.pow(rng(), 0.85) * 42);          // 30..72
+    // Parliament skews 40-70 (median ~56); a few younger members remain.
+    const age = Math.round(31 + Math.pow(rng(), 0.62) * 42);          // 31..73
     const ageT = Math.min(1, Math.max(0, (age - 28) / 46));
 
     // Statistical head model coefficients (synthetic identity).

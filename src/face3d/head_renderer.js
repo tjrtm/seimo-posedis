@@ -18,7 +18,7 @@ import {
 import { derivePersona } from './persona.js';
 import { sculptIdentity } from './sculpt.js';
 import { HairSystem } from './hair.js';
-import { buildWardrobe, buildGlasses, buildEarrings, measureNeck } from './wardrobe.js';
+import { buildWardrobeSteps, buildGlasses, buildEarrings, measureNeck } from './wardrobe.js';
 import { createStudioEnvironment, createStudioLights, createBackdrop, fitBackdrop } from './studio.js';
 import { BroadcastPost } from './post.js';
 import { IdleFaceDriver } from './idle_driver.js';
@@ -46,6 +46,10 @@ export function webglAvailable() {
     } catch (error) {
         return false;
     }
+}
+
+function speakerKey(info) {
+    return JSON.stringify([info?.name || '', info?.party || '', info?.gender || '', info?.personality || '', info?.tone || '']);
 }
 
 export class HeadRenderer {
@@ -119,7 +123,8 @@ export class HeadRenderer {
         this._observe();
         this._resize();
         this.ready = true;
-        this.setSpeaker(this.pendingSpeaker || { name: '', party: '' }, { immediate: true });
+        this.setSpeaker(this.pendingSpeaker || { name: '', party: '' }, { immediate: true, onShown: this._pendingShown });
+        this._pendingShown = null;
         this._lastTime = performance.now();
         this._loop = this._loop.bind(this);
         this._raf = requestAnimationFrame(this._loop);
@@ -216,29 +221,189 @@ export class HeadRenderer {
 
     // ----------------------------------------------------------- speaker
 
-    setSpeaker(info, { immediate = false } = {}) {
-        const key = JSON.stringify([info?.name || '', info?.party || '', info?.gender || '', info?.personality || '', info?.tone || '']);
+    // A speaker change is built off-scene in small steps spread over several
+    // frames (the current head keeps animating), its programs and buffers are
+    // warmed up offscreen, and only then swapped in under a short dissolve.
+    // Only the latest request wins; stale builds are cancelled and disposed.
+    // `onShown(info)` fires when the new face becomes visible (dissolve
+    // midpoint) so captions/lower thirds can change in the same frame.
+    setSpeaker(info, { immediate = false, onShown = null } = {}) {
+        const key = speakerKey(info);
         if (!this.ready) {
             this.pendingSpeaker = info;
+            this._pendingShown = onShown;
             return;
         }
-        if (key === this._speakerKey) return;
+        if (key === this._speakerKey) {
+            const job = this._job;
+            if (job && job.key === key) {
+                if (onShown) job.callbacks.push(onShown);
+            } else if (onShown) {
+                onShown(info);
+            }
+            return;
+        }
         this._speakerKey = key;
         const persona = derivePersona(info || {});
+        if (immediate || !this.persona) {
+            this._cancelJob();
+            this._discardPrepared();
+            this._applyPersona(persona);
+            this._setDriverPersona(persona, info);
+            if (onShown) onShown(info);
+            return;
+        }
+        this._startJob(key, info, persona, onShown);
+    }
+
+    /** Hint: build this speaker in idle frames so a later setSpeaker is instant. */
+    prepareSpeaker(info) {
+        if (!this.ready || !info || !info.name) return;
+        const key = speakerKey(info);
+        if (key === this._speakerKey || (this._prepared && this._prepared.key === key) || (this._prepJob && this._prepJob.key === key)) return;
+        this._discardPrepared();
+        this._prepJob = this._newJob(key, info, derivePersona(info));
+    }
+
+    _setDriverPersona(persona, info) {
         if (this.driver && typeof this.driver.setPersona === 'function') {
             this.driver.setPersona({ seed: persona.seedKey, energy: persona.energy, tone: info?.tone, personality: info?.personality });
         }
-        if (immediate || !this.persona) {
-            this._applyPersona(persona);
-            return;
-        }
-        // Broadcast-style dissolve: freeze the last frame, rebuild, cross-fade.
-        if (this._dissolveTo(persona)) return;
-        this._pendingPersona = persona;
-        this.fadeTarget = 0;
     }
 
-    _dissolveTo(persona) {
+    _newJob(key, info, persona) {
+        const partial = { persona, objects: [] };
+        return {
+            key, info, persona, partial,
+            gen: this._buildSpeaker(persona, partial),
+            built: null, callbacks: [],
+            started: performance.now(), cpuMs: 0, longestMs: 0, slices: 0, frames: 0
+        };
+    }
+
+    _startJob(key, info, persona, onShown) {
+        this._cancelJob();
+        let job;
+        if (this._prepared && this._prepared.key === key) {
+            job = this._prepared;
+            this._prepared = null;
+            job.fromPrepared = true;
+        } else if (this._prepJob && this._prepJob.key === key) {
+            job = this._prepJob;
+            this._prepJob = null;
+            job.fromPrepared = true;
+        } else {
+            this._discardPrepared();
+            job = this._newJob(key, info, persona);
+        }
+        job.info = info;
+        job.requested = performance.now();
+        if (onShown) job.callbacks.push(onShown);
+        this._job = job;
+        this._finishStalledJob();
+    }
+
+    _cancelJob() {
+        const job = this._job;
+        this._job = null;
+        if (job) this._disposeJob(job);
+    }
+
+    _discardPrepared() {
+        if (this._prepJob) this._disposeJob(this._prepJob);
+        if (this._prepared) this._disposeJob(this._prepared);
+        this._prepJob = null;
+        this._prepared = null;
+    }
+
+    _disposeJob(job) {
+        if (job.gen) {
+            try { job.gen.return(); } catch (error) { /* ignore */ }
+        }
+        this._disposeSpeakerObjects((job.built || job.partial).objects);
+    }
+
+    // Runs build steps until the frame budget is used; returns the job's state.
+    _runJob(job, budgetMs) {
+        if (job.built) return true;
+        const start = performance.now();
+        job.frames++;
+        for (;;) {
+            const t = performance.now();
+            const step = job.gen.next();
+            const d = performance.now() - t;
+            job.cpuMs += d;
+            job.slices++;
+            job.longestMs = Math.max(job.longestMs, d);
+            if (step.done) {
+                job.built = step.value;
+                job.gen = null;
+                return true;
+            }
+            if (performance.now() - start >= budgetMs) return false;
+        }
+    }
+
+    // Called once per animation frame before rendering. Returns true when the
+    // frame was already rendered by a swap.
+    _pumpJobs() {
+        const job = this._job;
+        // Frame budget for build steps: ~8 ms, more on devices whose frames are
+        // slow anyway (keeps the switch latency bounded there).
+        const budget = Math.max(8, Math.min(60, this.stats.avgMs * 0.5));
+        if (job) {
+            if (!this._runJob(job, budget)) return false;
+            this._job = null;
+            return this._completeJob(job, true);
+        }
+        const prep = this._prepJob;
+        if (prep && this._runJob(prep, 5)) {
+            this._prepJob = null;
+            this._prepared = prep;
+        }
+        return false;
+    }
+
+    _completeJob(job, dissolve) {
+        const t = performance.now();
+        const built = job.built;
+        const notify = () => {
+            for (const cb of job.callbacks) {
+                try { cb(job.info); } catch (error) { console.warn('Seimas 3D head: onShown callback failed', error); }
+            }
+        };
+        this._setDriverPersona(built.persona, job.info);
+        const dissolved = dissolve && this._dissolveTo(built, notify);
+        if (!dissolved) {
+            this._swapIn(built);
+            notify();
+        }
+        const now = performance.now();
+        this.lastSwitch = {
+            name: built.persona.name,
+            prepared: Boolean(job.fromPrepared),
+            buildCpuMs: Math.round(job.cpuMs),
+            longestStepMs: Math.round(job.longestMs),
+            swapMs: Math.round(now - t),
+            swapInMs: Math.round(this.lastSwapInMs || 0),
+            frames: job.frames,
+            latencyMs: Math.round(now - (job.requested || job.started))
+        };
+        this.lastBuildMs = job.cpuMs;
+        return dissolved;
+    }
+
+    // Finishes the pending build synchronously when no frames are coming
+    // (hidden tab, off-screen, paused loop or lost context).
+    _finishStalledJob() {
+        const job = this._job;
+        if (!job || (this._visible && this._inView && !this.paused && !this._contextLost && this._raf)) return;
+        this._job = null;
+        this._runJob(job, Infinity);
+        this._completeJob(job, false);
+    }
+
+    _dissolveTo(built, onMidpoint) {
         if (!this.canvas || !this.canvas.width || !this._visible || !this._inView || this.paused || this._contextLost) return false;
         try {
             // Render now so the drawing buffer is valid within this task.
@@ -256,10 +421,21 @@ export class HeadRenderer {
             if (this._dissolveEl && this._dissolveEl.parentNode) this._dissolveEl.parentNode.removeChild(this._dissolveEl);
             this._dissolveEl = snap;
             this.container.appendChild(snap);
-            this._applyPersona(persona);
+            this._swapIn(built);
             this.renderFrame(0);
-            requestAnimationFrame(() => requestAnimationFrame(() => { snap.style.opacity = '0'; }));
-            setTimeout(() => { if (snap.parentNode) snap.parentNode.removeChild(snap); }, 800);
+            let fired = false;
+            const midpoint = () => {
+                if (fired) return;
+                fired = true;
+                if (onMidpoint) onMidpoint();
+            };
+            requestAnimationFrame(() => requestAnimationFrame(() => {
+                snap.style.opacity = '0';
+                setTimeout(midpoint, 200);
+            }));
+            // Safety net if frames stall (hidden tab): never hold the caption back.
+            setTimeout(midpoint, 900);
+            setTimeout(() => { if (snap.parentNode) snap.parentNode.removeChild(snap); }, 1000);
             return true;
         } catch (error) {
             return false;
@@ -274,34 +450,232 @@ export class HeadRenderer {
         return this.morphSource;
     }
 
-    _clearSpeakerObjects() {
-        for (const obj of this.speakerObjects) {
-            if (obj.mesh) {
-                this.scene.remove(obj.mesh);
-                obj.mesh.geometry.dispose();
-            }
-            if (obj.group) this.scene.remove(obj.group);
+    _disposeSpeakerObjects(list) {
+        for (const obj of list) {
+            const root = obj.mesh || obj.group;
+            if (root && root.parent) root.parent.remove(root);
+            if (obj.mesh) obj.mesh.geometry.dispose();
             if (obj.dispose) obj.dispose();
         }
+    }
+
+    _clearSpeakerObjects() {
+        this._disposeSpeakerObjects(this.speakerObjects);
         this.speakerObjects = [];
     }
 
+    /** Synchronous build + swap (first speaker, lab, hidden tab). */
     _applyPersona(persona) {
         const t0 = performance.now();
-        this.persona = persona;
+        const steps = this._buildSpeaker(persona, { persona, objects: [] }, { warm: false });
+        let step = steps.next();
+        while (!step.done) step = steps.next();
+        this._swapIn(step.value);
+        this.lastBuildMs = performance.now() - t0;
+    }
+
+    /**
+     * Generator: builds everything for a persona without touching the scene
+     * or the shared state the current head renders with. Yields between
+     * steps; returns `built` for _swapIn. Objects go into `built.objects` as
+     * they are made so a cancelled build can be disposed.
+     */
+    *_buildSpeaker(persona, built, { warm = true } = {}) {
         const asset = this.asset;
         const ranges = asset.meta.ranges;
         const neutralNormals = this._neutralNormals || (this._neutralNormals = asset.sourceNormals(asset.sourcePositions));
-        const baked = asset.bakeIdentity(persona.identity, positions => sculptIdentity(positions, neutralNormals, ranges, persona));
-        const bakedNormals = asset.applyToGeometry(this.headGeometry, baked);
-        this.baked = baked;
-        this._updateHeadLandmarks(baked);
+        built.baked = asset.bakeIdentity(persona.identity, positions => sculptIdentity(positions, neutralNormals, ranges, persona));
+        yield 'identity';
+        built.bakedNormals = asset.sourceNormals(built.baked);
+        built.landmarks = this._measureHeadLandmarks(built.baked);
+        yield 'landmarks';
+
+        // Clothing first: hair collides with it.
+        const neck = measureNeck(built.baked, ranges.head_neck[1]);
+        const steps = buildWardrobeSteps(persona, neck, this.deformUniforms, {});
+        let step = steps.next();
+        while (!step.done) {
+            yield 'wardrobe';
+            step = steps.next();
+        }
+        const wardrobe = step.value;
+        built.wardrobe = wardrobe;
+        built.objects.push({ group: wardrobe.group, dispose: wardrobe.dispose });
+        yield 'wardrobe';
+
+        // The groom builder configures shared materials/uniforms for the new
+        // persona; record what it changed and put the current state back
+        // until the swap.
+        const hairOptions = {
+            quality: this.quality,
+            torso: wardrobe.torso,
+            headInfo: built.landmarks.headInfo,
+            skinUniforms: this.skinUniforms,
+            lashStripMaterial: this.headMaterials.lashes
+        };
+        let groom;
+        if (typeof this.hair.buildStaged === 'function') {
+            // Staged groom build (scalp / brows+lashes / beard+morph): the
+            // shared groom state is swapped in and out around every step.
+            const hairSteps = this.hair.buildStaged(asset, built.baked, built.bakedNormals, persona, hairOptions);
+            let hairState = null;
+            for (;;) {
+                const before = this._captureSharedState();
+                if (hairState) this._restoreSharedState(hairState);
+                let step;
+                try {
+                    step = hairSteps.next();
+                    hairState = this._captureSharedState();
+                } finally {
+                    this._restoreSharedState(before);
+                }
+                if (step.done) {
+                    groom = step.value;
+                    built.sharedState = this._diffSharedState(before, hairState);
+                    break;
+                }
+                yield 'hair';
+            }
+        } else {
+            const before = this._captureSharedState();
+            try {
+                groom = this.hair.build(asset, built.baked, built.bakedNormals, persona, hairOptions);
+                built.sharedState = this._diffSharedState(before, this._captureSharedState());
+            } finally {
+                this._restoreSharedState(before);
+            }
+        }
+        for (const mesh of groom.meshes) built.objects.push({ mesh });
+        built.objects.push({ dispose: groom.dispose });
+        built.hairMs = groom.ms;
+        yield 'hair';
+
+        const glasses = buildGlasses(persona, built.landmarks.headInfo, this.deformUniforms);
+        if (glasses) built.objects.push({ group: glasses.group, dispose: glasses.dispose });
+        const earrings = buildEarrings(persona, built.landmarks.headInfo, this.deformUniforms);
+        if (earrings) built.objects.push({ group: earrings.group, dispose: earrings.dispose });
+        if (warm) {
+            yield 'accessories';
+            yield* this._warmUp(built);
+        }
+        return built;
+    }
+
+    // Compiles the new objects' programs against the live scene's lights
+    // (asynchronously where the driver supports it) and uploads their
+    // buffers with offscreen renders, one object per step.
+    *_warmUp(built) {
+        const roots = built.objects.map(o => o.mesh || o.group).filter(Boolean);
+        if (!roots.length || this._contextLost) return;
+        const holder = new THREE.Group();
+        for (const root of roots) holder.add(root);
+        let compiled = false;
+        try {
+            this.renderer.compileAsync(holder, this.camera, this.scene).then(() => { compiled = true; }, () => { compiled = true; });
+        } catch (error) {
+            compiled = true;
+        }
+        const until = performance.now() + 3000;
+        while (!compiled && performance.now() < until) yield 'compile';
+        for (const root of roots) {
+            this._warmRender(root);
+            yield 'upload';
+        }
+        for (const root of roots) holder.remove(root);
+    }
+
+    _warmRender(root) {
+        if (this._contextLost || !this.post || !this.post.sceneTarget) return;
+        const renderer = this.renderer;
+        const scene = this.scene;
+        const hidden = [];
+        for (const child of scene.children) {
+            if (!child.isLight && child.visible) {
+                child.visible = false;
+                hidden.push(child);
+            }
+        }
+        const parent = root.parent;
+        scene.add(root);
+        const autoShadow = renderer.shadowMap.autoUpdate;
+        const target = renderer.getRenderTarget();
+        try {
+            renderer.shadowMap.autoUpdate = false;
+            renderer.setRenderTarget(this.post.sceneTarget);
+            renderer.render(scene, this.camera);
+        } finally {
+            renderer.setRenderTarget(target);
+            renderer.shadowMap.autoUpdate = autoShadow;
+            scene.remove(root);
+            if (parent) parent.add(root);
+            for (const child of hidden) child.visible = true;
+        }
+    }
+
+    // Uniform values (and a few fields) that per-speaker builders write into
+    // long-lived materials: the groom materials and the skin's hair layers.
+    _sharedStateSlots() {
+        const slots = [];
+        const hair = this.hair;
+        const addUniforms = (owner, uniforms) => {
+            for (const name of Object.keys(uniforms || {})) {
+                const u = uniforms[name];
+                if (u && typeof u === 'object' && 'value' in u) slots.push({ owner: u, field: 'value', id: owner + '.' + name });
+            }
+        };
+        for (const key of Object.keys(hair)) {
+            const v = hair[key];
+            if (v && typeof v === 'object' && v.uniforms) addUniforms('hair.' + key, v.uniforms);
+            else if (key.endsWith('Uniforms')) addUniforms('hair.' + key, v);
+            else if (!(v && (v.isMaterial || v.isTexture))) slots.push({ owner: hair, field: key, id: 'hair#' + key });
+        }
+        addUniforms('skin', this.skinUniforms);
+        slots.push({ owner: this.headMaterials.lashes, field: 'visible', id: 'lashes#visible' });
+        return slots;
+    }
+
+    _captureSharedState() {
+        const state = new Map();
+        for (const slot of this._sharedStateSlots()) {
+            const v = slot.owner[slot.field];
+            state.set(slot.id, { slot, value: v && typeof v.clone === 'function' && !v.isTexture ? v.clone() : v });
+        }
+        return state;
+    }
+
+    _diffSharedState(before, after) {
+        const changed = new Map();
+        for (const [id, entry] of after) {
+            const prev = before.get(id);
+            const a = entry.value, b = prev ? prev.value : undefined;
+            const same = a && typeof a.equals === 'function' && !a.isTexture ? b && a.equals(b) : a === b;
+            if (!same) changed.set(id, entry);
+        }
+        return changed;
+    }
+
+    _restoreSharedState(state) {
+        for (const { slot, value } of state.values()) {
+            const cur = slot.owner[slot.field];
+            if (cur && value && typeof cur.copy === 'function' && !cur.isTexture && cur !== value) cur.copy(value);
+            else slot.owner[slot.field] = value;
+        }
+    }
+
+    /** Makes a built speaker current. Cheap: mostly assignments and one geometry update. */
+    _swapIn(built) {
+        const t0 = performance.now();
+        const persona = built.persona;
+        this.persona = persona;
+        this.asset.applyToGeometry(this.headGeometry, built.baked);
+        this.baked = built.baked;
+        this._applyHeadLandmarks(built.landmarks);
         this._clearSpeakerObjects();
 
-        // Skin / eye / mouth parameters.
+        // Skin / eye / mouth parameters, then the groom's shared state.
         const s = this.skinUniforms;
         applySkinPersona(s, persona);
-        // Hair-related skin layers (scalp, brow, beard shadow) are set by the HairSystem.
+        if (built.sharedState) this._restoreSharedState(built.sharedState);
 
         const e = this.eyeUniforms;
         e.uIrisInner.value.setRGB(...persona.eyes.inner);
@@ -312,45 +686,35 @@ export class HeadRenderer {
         this.mouthUniforms.uTeethColor.value.setRGB(...persona.teeth);
         this.lashUniforms.uLashDensity.value = persona.female ? 1.15 : 0.9;
 
-        // Clothing first: hair collides with it.
-        const neck = measureNeck(baked, ranges.head_neck[1]);
-        const wardrobe = buildWardrobe(persona, neck, this.deformUniforms, { skinColor: s.uSkinBase ? s.uSkinBase.value : null });
-        this.wardrobe = wardrobe;
-        this.scene.add(wardrobe.group);
-        this.speakerObjects.push({ group: wardrobe.group, dispose: wardrobe.dispose });
-        this.torso = wardrobe.torso;
-
-        const groom = this.hair.build(asset, baked, bakedNormals, persona, {
-            quality: this.quality,
-            torso: wardrobe.torso,
-            headInfo: this.headInfo,
-            skinUniforms: s,
-            lashStripMaterial: this.headMaterials.lashes
-        });
-        for (const mesh of groom.meshes) {
-            this.scene.add(mesh);
-            this.speakerObjects.push({ mesh });
+        this.wardrobe = built.wardrobe;
+        this.torso = built.wardrobe.torso;
+        for (const obj of built.objects) {
+            const root = obj.mesh || obj.group;
+            if (root) this.scene.add(root);
         }
-        this.speakerObjects.push({ dispose: groom.dispose });
-        this.lastHairMs = groom.ms;
-
-        const glasses = buildGlasses(persona, this.headInfo, this.deformUniforms);
-        if (glasses) {
-            this.scene.add(glasses.group);
-            this.speakerObjects.push({ group: glasses.group, dispose: glasses.dispose });
-        }
-        const earrings = buildEarrings(persona, this.headInfo, this.deformUniforms);
-        if (earrings) {
-            this.scene.add(earrings.group);
-            this.speakerObjects.push({ group: earrings.group, dispose: earrings.dispose });
-        }
+        this.speakerObjects = built.objects;
+        this.lastHairMs = built.hairMs;
         this.backdrop.material.uniforms.uAccent.value.setRGB(...persona.clothing.accent);
         this.backdrop.material.uniforms.uAccentAmount.value = 1;
         this._frameCamera();
-        this.lastBuildMs = performance.now() - t0;
+        this.lastSwapInMs = performance.now() - t0;
     }
 
     _updateHeadLandmarks(baked) {
+        this._applyHeadLandmarks(this._measureHeadLandmarks(baked));
+    }
+
+    _applyHeadLandmarks(lm) {
+        this.deformUniforms.uEyeCenter.value[0].copy(lm.eyeCentres[0]);
+        this.deformUniforms.uEyeCenter.value[1].copy(lm.eyeCentres[1]);
+        this.eyeUniforms.uEyeAxis.value[0].copy(lm.axes[0]);
+        this.eyeUniforms.uEyeAxis.value[1].copy(lm.axes[1]);
+        this.headInfo = lm.headInfo;
+        this.focusPoint = lm.focusPoint;
+    }
+
+    /** Eye centres/axes, glasses and earring anchors of a baked head (pure). */
+    _measureHeadLandmarks(baked) {
         const asset = this.asset;
         const [ir0, ir1] = asset.meta.irisRanges;
         const r = asset.meta.ranges;
@@ -376,10 +740,6 @@ export class HeadRenderer {
             }
             return disc.multiplyScalar(1 / Math.max(1, n)).sub(c).normalize();
         });
-        this.deformUniforms.uEyeCenter.value[0].copy(eyeCentres[0]);
-        this.deformUniforms.uEyeCenter.value[1].copy(eyeCentres[1]);
-        this.eyeUniforms.uEyeAxis.value[0].copy(axes[0]);
-        this.eyeUniforms.uEyeAxis.value[1].copy(axes[1]);
         // Cornea front for glasses placement.
         let corneaFrontZ = -Infinity;
         for (let i = r.eyeball_left[0]; i < r.eyeball_right[1]; i++) corneaFrontZ = Math.max(corneaFrontZ, baked[i * 3 + 2]);
@@ -404,7 +764,7 @@ export class HeadRenderer {
             }
             if (best) earlobes.push(best.add(new THREE.Vector3(0, -0.003, 0)));
         }
-        this.headInfo = {
+        const headInfo = {
             eyeCentres,
             corneaFrontZ,
             templeHalfWidth: Math.max(0.06, templeHalfWidth),
@@ -414,7 +774,8 @@ export class HeadRenderer {
             baked,
             skinEnd
         };
-        this.focusPoint = eyeCentres[0].clone().add(eyeCentres[1]).multiplyScalar(0.5);
+        const focusPoint = eyeCentres[0].clone().add(eyeCentres[1]).multiplyScalar(0.5);
+        return { eyeCentres, axes, headInfo, focusPoint };
     }
 
     _frameCamera() {
@@ -504,12 +865,14 @@ export class HeadRenderer {
         this._onVisibility = () => {
             this._visible = !document.hidden;
             this._wake();
+            this._finishStalledJob();
         };
         document.addEventListener('visibilitychange', this._onVisibility);
         if ('IntersectionObserver' in window) {
             this._io = new IntersectionObserver(entries => {
                 this._inView = entries.some(e => e.isIntersecting);
                 this._wake();
+                this._finishStalledJob();
             });
             this._io.observe(this.container);
         }
@@ -566,6 +929,11 @@ export class HeadRenderer {
         if (!this._visible || !this._inView || this._contextLost || this.paused) return;   // resumed by _wake()
         const dt = Math.min(0.1, Math.max(0, (now - this._lastTime) / 1000));
         this._lastTime = now;
+        // Speaker builds run in slices before the frame; a swap renders itself.
+        if (this._pumpJobs()) {
+            this._raf = requestAnimationFrame(this._loop);
+            return;
+        }
         const t0 = performance.now();
         this.renderFrame(dt);
         this._adaptQuality(performance.now() - t0 + (dt > 0 ? 0 : 0));
@@ -579,11 +947,17 @@ export class HeadRenderer {
         const bs = frame.blendshapes || {};
         const jawScale = 0.9;
         // Slight resting upper-lid droop: the source rig's neutral eyes are wide open.
-        const lidRest = 0.16;
+        const lidRest = 0.2;
+        // Lids move together (only a trace of per-side difference survives),
+        // so expression noise never leaves one eye half-closed.
+        const blinkAvg = ((+bs.eyeBlinkLeft || 0) + (+bs.eyeBlinkRight || 0)) * 0.5;
         for (const entry of this.morphMap) {
             let w = +bs[entry.name] || 0;
             if (entry.name === 'jawOpen' || entry.name === 'mouthClose') w *= jawScale;
-            else if (entry.name === 'eyeBlinkLeft' || entry.name === 'eyeBlinkRight') w = lidRest + w * (1 - lidRest);
+            else if (entry.name === 'eyeBlinkLeft' || entry.name === 'eyeBlinkRight') {
+                w = blinkAvg + (w - blinkAvg) * 0.2;
+                w = lidRest + w * (1 - lidRest);
+            }
             for (const idx of entry.indices) infl[idx] = w;
         }
         for (const mesh of [this.headMesh, this.overlayMesh, this.browMesh, this.beardMesh]) {
@@ -614,12 +988,6 @@ export class HeadRenderer {
         // Fade handling for speaker cuts.
         if (this.fadeTarget < this.fade) this.fade = Math.max(this.fadeTarget, this.fade - dt / 0.16);
         else if (this.fadeTarget > this.fade) this.fade = Math.min(this.fadeTarget, this.fade + dt / 0.28);
-        if (this._pendingPersona && this.fade <= 0.001) {
-            const p = this._pendingPersona;
-            this._pendingPersona = null;
-            this._applyPersona(p);
-            this.fadeTarget = 1;
-        }
         let frame = this.frameOverride;
         if (!frame) {
             try {
@@ -670,6 +1038,8 @@ export class HeadRenderer {
             try { this.driver.destroy(); } catch (error) { /* ignore */ }
         }
         if (this.scene) {
+            this._cancelJob();
+            this._discardPrepared();
             this._clearSpeakerObjects();
             this.headGeometry.dispose();
             const mats = new Set();
