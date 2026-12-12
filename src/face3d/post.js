@@ -187,6 +187,15 @@ void main() {
     float centreDepth = linearDepth(vUv);
     float centreCoc = coc(centreDepth);
     vec3 color = texture2D(tColor, vUv).rgb;
+    // Lateral chromatic aberration towards the frame edges (before the
+    // sharpening, whose luma delta then lands on all three channels alike).
+    vec2 fromCentre = vUv - 0.5;
+    float edge = dot(fromCentre, fromCentre);
+    if (uAberration > 0.0) {
+        vec2 shift = fromCentre * edge * uAberration * 0.012;
+        color.r = mix(color.r, texture2D(tColor, vUv - shift).r, 0.85);
+        color.b = mix(color.b, texture2D(tColor, vUv + shift).b, 0.85);
+    }
     if (centreCoc < 0.6 && uSharpen > 0.0) {
         // Camera detail enhancement (luma unsharp mask) on in-focus areas.
         vec3 n = texture2D(tColor, vUv + vec2(texel.x, 0.0)).rgb + texture2D(tColor, vUv - vec2(texel.x, 0.0)).rgb
@@ -212,14 +221,6 @@ void main() {
             wsum += w;
         }
         color = acc / wsum;
-    }
-    // Lateral chromatic aberration towards the frame edges.
-    vec2 fromCentre = vUv - 0.5;
-    float edge = dot(fromCentre, fromCentre);
-    if (uAberration > 0.0) {
-        vec2 shift = fromCentre * edge * uAberration * 0.012;
-        color.r = mix(color.r, texture2D(tColor, vUv - shift).r, 0.85);
-        color.b = mix(color.b, texture2D(tColor, vUv + shift).b, 0.85);
     }
     // Contact occlusion (only on in-focus foreground; the plate is far away).
     color *= mix(1.0, texture2D(tAo, vUv).r, uAoStrength * (1.0 - smoothstep(0.6, 2.0, centreCoc)));

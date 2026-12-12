@@ -477,7 +477,9 @@ albedo = mix( albedo, albedo * vec3( 0.7, 0.6, 0.58 ), eyeSocket );
 
 skinAlbedo = albedo;
 diffuseColor.rgb = albedo;
-skinDebugColor = uSkinDebug < 1.5 ? albedo : uSkinDebug < 2.5 ? vec3( maps.g, maps.r, maps.b ) : uSkinDebug < 3.5 ? vec3( texture2D( tSkinNormal, vUv ).b ) : vec3( maps3.a, maps3.b, maps3.g );
+// Debug views: 1 albedo, 2 maps, 3 AO, 4 curvature/thin, 5 specular only,
+// 6 regions (oil / flush / lips).
+skinDebugColor = uSkinDebug > 5.5 ? vec3( maps2.g, maps.r, lips ) : uSkinDebug < 1.5 ? albedo : uSkinDebug < 2.5 ? vec3( maps.g, maps.r, maps.b ) : uSkinDebug < 3.5 ? vec3( texture2D( tSkinNormal, vUv ).b ) : vec3( maps3.a, maps3.b, maps3.g );
 float skinOil = maps2.g;
 float skinLips = lips;
 float skinBeard = beard;
@@ -625,7 +627,7 @@ export function createSkinMaterial(textures, deformUniforms) {
             ['#include <normal_fragment_maps>', SKIN_NORMAL],
             ['#include <aomap_fragment>', SKIN_AO],
             ['#include <shadowmap_pars_fragment>', SKIN_SHADOW_PARS],
-            ['#include <opaque_fragment>', '#include <opaque_fragment>\nif ( uSkinDebug > 0.5 ) gl_FragColor = vec4( skinDebugColor, 1.0 );']
+            ['#include <opaque_fragment>', '#include <opaque_fragment>\nif ( abs( uSkinDebug - 5.0 ) < 0.5 ) gl_FragColor = vec4( ( reflectedLight.directSpecular + reflectedLight.indirectSpecular ) * 6.0, 1.0 );\nelse if ( uSkinDebug > 0.5 ) gl_FragColor = vec4( skinDebugColor, 1.0 );']
         ],
         onShader(shader) {
             // lights_fragment_begin is included verbatim; expand and patch the
