@@ -806,7 +806,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
 
     // ---- Tie knot (needed early: collar points ride over it).
     const knot = tie ? {
-        top: band.ft - 0.0005,
+        top: band.ft + 0.001,              // covers the band gap (snug under the collar)
         h: 0.043 + rng() * 0.006,
         wTop: 0.0235 + rng() * 0.003,
         wBot: 0.012,
@@ -1001,8 +1001,15 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
                 const dropFront = foldY - tipY;
                 // Outer edge runs nearly straight from the point up towards the
                 // shoulder (no rounded lobe beside the jacket gorge).
-                const drop = lerp(dropFront, foldY - bandBottom(phiBase) + 0.004, Math.pow(clamp(v / 0.42, 0, 1), 0.85));
-                const shear = (phiTip - phi0) * (1 - smoothstep(0, 0.38, v));
+                // The outer edge (t = 1) runs straight from the point up and out
+                // to where it passes under the jacket collar: angle and drop are
+                // interpolated together over the leaf (a separate angle shear and
+                // drop made it go out, then up - a rounded club shape).
+                const vE = 0.4, k = clamp(v / vE, 0, 1);
+                const phiSide = phi0 + (Math.PI - phi0) * vE;
+                const phiEdge = v < vE ? lerp(phiTip, phiSide, k) : phiBase;
+                const drop = lerp(dropFront, foldY - bandBottom(phiBase) + 0.004, k);
+                const shear = phiEdge - phiBase;
                 const y = foldY - t * drop;
                 const phi = (phiBase + t * shear) * side;
                 const front = 1 - smoothstep(0, 0.35, v);
@@ -1050,7 +1057,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
                     if (Math.abs(p.x - cx - knot.lean - knot.shift) < tieHalfWidth(y) && bz > p.z) p.z = bz;
                 }
                 const ends = smoothstep(0, 0.12, v) * smoothstep(1, 0.75, v);
-                return 1 - 0.3 * Math.pow(1 - u, 1.6) * ends;
+                return 1 - 0.42 * Math.pow(1 - u, 1.6) * ends;
             }, () => [0, 0]);
             add(shade, collarShadeMaterial(), 'collar-shadow', { cast: false, renderOrder: 2 });
         }
