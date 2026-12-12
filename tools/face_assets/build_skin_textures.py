@@ -234,6 +234,31 @@ def poly_edge_distance_xy(x, y, poly):
     return d
 
 
+def smooth_closed(points, samples=24):
+    """Closed centripetal Catmull-Rom curve through `points` (2D), sampled
+    `samples` times per span: a polygon through a dozen landmarks shows its
+    corners in close-up (e.g. the vermilion border)."""
+    pts = [np.asarray(p, dtype=np.float64) for p in points]
+    n = len(pts)
+    out = []
+    for i in range(n):
+        p0, p1, p2, p3 = pts[(i - 1) % n], pts[i], pts[(i + 1) % n], pts[(i + 2) % n]
+        t0 = 0.0
+        t1 = t0 + max(np.linalg.norm(p1 - p0), 1e-6) ** 0.5
+        t2 = t1 + max(np.linalg.norm(p2 - p1), 1e-6) ** 0.5
+        t3 = t2 + max(np.linalg.norm(p3 - p2), 1e-6) ** 0.5
+        for k in range(samples):
+            t = t1 + (t2 - t1) * k / samples
+            a1 = (t1 - t) / (t1 - t0) * p0 + (t - t0) / (t1 - t0) * p1
+            a2 = (t2 - t) / (t2 - t1) * p1 + (t - t1) / (t2 - t1) * p2
+            a3 = (t3 - t) / (t3 - t2) * p2 + (t - t2) / (t3 - t2) * p3
+            b1 = (t2 - t) / (t2 - t0) * a1 + (t - t0) / (t2 - t0) * a2
+            b2 = (t3 - t) / (t3 - t1) * a2 + (t - t1) / (t3 - t1) * a3
+            c = (t2 - t) / (t2 - t1) * b1 + (t - t1) / (t2 - t1) * b2
+            out.append((float(c[0]), float(c[1])))
+    return out
+
+
 # ---------------------------------------------------------------- fields ---
 def interp_closed(theta, table):
     """Piecewise-linear lookup on |theta| (0..pi)."""
@@ -269,6 +294,7 @@ def build_fields(P, N, K, L):
     # Push the contour out slightly: Multi-PIE points sit on the vermilion border.
     cx, cy = np.mean([p[0] for p in outer]), np.mean([p[1] for p in outer])
     outer = [(cx + (px - cx) * 1.06, cy + (py - cy) * 1.10) for px, py in outer]
+    outer = smooth_closed(outer)
     inside = point_in_poly_xy(x, y, outer) & (z > 9.0)
     edge = poly_edge_distance_xy(x, y, outer)
     lips = np.where(inside, smoothstep(0.0, 0.14, edge), 0.0)

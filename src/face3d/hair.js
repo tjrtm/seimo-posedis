@@ -112,6 +112,8 @@ function createStrandUniforms() {
         uPixelScale: { value: 0.001 },
         uPixelOrtho: { value: 0 },
         uCovAlpha: { value: 0.35 },
+        uCovGain: { value: 1 },
+        uCovGainFar: { value: 0 },
         uTaper: { value: 0.25 },
         uVariation: { value: 0.55 },
         uLockVariation: { value: 0 },
@@ -163,6 +165,7 @@ varying vec3 vHairT;
 varying vec4 vHairData;
 varying vec4 vHairData2;
 varying float vHairCov;
+varying float vHairFoot;
 ` + MORPH_PARS;
 
 const HAIR_VERTEX_BEGIN = /* glsl */`
@@ -183,7 +186,11 @@ transformed += hairMorph();
     vec3 sideO = transpose( mv ) * sideV;
     float taper = mix( 1.0, uTaper, aHair.y * aHair.y );
     float w = uHairWidth * aHair.w * taper;
-    float wMin = uMinPixel * ( uPixelScale * max( -mvp.z, 0.01 ) + uPixelOrtho );
+    // Pixel footprint (m) at this depth; vHairFoot (mm per pixel) drives the
+    // per-groom level of detail by screen size in the fragment shader.
+    float foot = uPixelScale * max( -mvp.z, 0.01 ) + uPixelOrtho;
+    vHairFoot = foot * 1000.0;
+    float wMin = uMinPixel * foot;
     float cov = 1.0;
     if ( w < wMin ) {
         cov = w / wMin;
@@ -205,6 +212,8 @@ const HAIR_FRAGMENT_PARS = /* glsl */`
 uniform vec3 uHairColor;
 uniform vec3 uHairWhite;
 uniform float uCovAlpha;
+uniform float uCovGain;
+uniform float uCovGainFar;
 uniform float uVariation;
 uniform float uLockVariation;
 uniform float uRedVariation;
@@ -222,8 +231,12 @@ varying vec3 vHairT;
 varying vec4 vHairData;
 varying vec4 vHairData2;
 varying float vHairCov;
+varying float vHairFoot;
 vec3 hairBase;
 float hairOcclusion;
+// 0 when single hairs resolve on screen (<= ~0.4 mm per pixel), 1 at
+// broadcast distance (>= ~1.3 mm per pixel, face ~150 px tall).
+float hairFar() { return smoothstep( 0.4, 1.3, vHairFoot ); }
 `;
 
 const HAIR_DIRECT = /* glsl */`
@@ -235,6 +248,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     vec3 N = geometryNormal;
     vec3 H = normalize( L + V );
     float rnd = vHairData.z;
+    float far = hairFar();
     float NL = dot( N, L );
     // Strands lying on the skin (facial hair, short cuts) are shadowed by it:
     // lights from behind the skin plane (rim lights) do not reach them.
@@ -246,17 +260,21 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     vec3 diffuse = material.diffuseColor * mix( 0.45, 1.0, sinTL ) * wrap * 0.9 * skinLit;
     // R lobe shifted towards the root (white), TRT towards the tip (tinted),
     // with per-strand shift noise (cuticle tilt / strand twist).
-    float jitter = fract( rnd * 37.1 ) - 0.5;
+    // At broadcast distance several strands share a pixel: per-strand shift
+    // noise and a narrow lobe alias into stripes, so the lobe widens (and
+    // dims) into one soft band and the jitter fades.
+    float jitter = ( fract( rnd * 37.1 ) - 0.5 ) * ( 1.0 - 0.75 * far );
+    float specPow = uSpecPower * mix( 1.0, 0.3, far );
     vec3 T1 = normalize( T + N * ( uSpecShift + jitter * 0.1 ) );
     vec3 T2 = normalize( T - N * ( uSpecShift * 1.7 + jitter * 0.14 ) );
     float th1 = dot( T1, H );
     float th2 = dot( T2, H );
-    float spec1 = pow( sqrt( max( 0.0, 1.0 - th1 * th1 ) ), uSpecPower );
-    float spec2 = pow( sqrt( max( 0.0, 1.0 - th2 * th2 ) ), uSpecPower * 0.3 );
+    float spec1 = pow( sqrt( max( 0.0, 1.0 - th1 * th1 ) ), specPow );
+    float spec2 = pow( sqrt( max( 0.0, 1.0 - th2 * th2 ) ), specPow * 0.3 );
     float facing = smoothstep( -0.15, 0.35, NL ) * skinLit;
     // Highlights are clamped: a sub-pixel strand must never flash brighter
     // than a soft sheen (avoids glitter on thin, dark hair).
-    vec3 spec = min( ( vec3( spec1 ) * 0.75 + hairBase * 1.6 * spec2 ) * uSpecStrength, vec3( uSpecMax ) );
+    vec3 spec = min( ( vec3( spec1 ) * 0.75 + hairBase * 1.6 * spec2 ) * uSpecStrength * mix( 1.0, 0.55, far ), vec3( uSpecMax ) );
     // Transmission (TT): back light through the fibres. Energy bounded by the
     // albedo; only outer, unoccluded strands away from the skin glow.
     float back = pow( saturate( dot( -L, V ) ), 6.0 );
@@ -279,10 +297,13 @@ const HAIR_ALBEDO = /* glsl */`
 {
     float rnd = vHairData.z;
     float t = vHairData.y;
+    // Per-strand / per-lock contrast is a close-up detail; at broadcast size
+    // it aliases into stripes, so it is pulled towards the mean colour.
+    float far = hairFar();
     // Melanin variation per strand: lightness spread in stops plus a
     // pheomelanin (red/yellow) shift; unpigmented (grey/white) strands are a
     // per-strand attribute, so greying reads as salt and pepper.
-    float lv = exp2( ( fract( rnd * 13.37 ) - 0.5 ) * uVariation + ( vHairData2.w - 0.5 ) * uLockVariation );
+    float lv = exp2( ( fract( rnd * 13.37 ) - 0.5 ) * uVariation * ( 1.0 - 0.5 * far ) + ( vHairData2.w - 0.5 ) * uLockVariation * ( 1.0 - 0.65 * far ) );
     vec3 pig = uHairColor * lv;
     pig *= mix( vec3( 1.0 ), vec3( 1.1, 0.97, 0.86 ), fract( rnd * 5.71 ) * uRedVariation );
     vec3 white = uHairWhite * ( 0.84 + 0.28 * fract( rnd * 3.17 ) );
@@ -296,11 +317,46 @@ const HAIR_ALBEDO = /* glsl */`
     c *= 1.0 + uTipLight * t * t;
     hairBase = c;
     hairOcclusion = vHairData2.x;
+    hairOcclusion = mix( hairOcclusion, 0.72 + ( hairOcclusion - 0.72 ) * 0.6, far );
     diffuseColor.rgb = c;
     float across = abs( vHairData.x );
     float edge = 1.0 - smoothstep( 0.55, 1.0, across ) * step( 0.99, vHairCov );
     float tip = 1.0 - smoothstep( 0.8, 1.0, t );
-    diffuseColor.a = edge * tip * mix( 1.0, vHairCov, uCovAlpha ) * vHairData2.z * uOpacityScale;
+    float op = vHairData2.z;
+    // Coverage model. The ribbon is never thinner than uMinPixel pixels;
+    // vHairCov = true width / ribbon width. Alpha = vHairCov is exactly
+    // width-proportional coverage (single hairs: lashes, brows, fine hairs).
+    // uCovAlpha < 1 boosts it for ribbons that stand for several hairs of a
+    // dense mass (scalp, beard), where true coverage would read see-through.
+    float covAlpha = uCovAlpha;
+    float cov = vHairCov;
+#ifdef HAIR_TRUE_COVERAGE
+    // Width-proportional at every distance; uCovGain (>= 1) only stands for
+    // hairs a ribbon represents (density), it adds no minimum-width floor.
+    // uCovGainFar: extra density at broadcast size for skin-lying grooms,
+    // where a pixel also holds the hairs' contact shadow on the skin.
+    covAlpha = 1.0;
+    cov = min( 1.0, vHairCov * uCovGain * ( 1.0 + uCovGainFar * far ) );
+#endif
+#ifdef HAIR_SCALP
+    // Scalp: the opacity attribute also encodes how dense the surroundings
+    // are (1 = inside the mass); hairline, mass edge and flyaway hairs get
+    // true coverage, blending smoothly into the boosted mass.
+    // (uCovGain: each scalp ribbon stands for ~2 real hairs.)
+    cov = min( 1.0, vHairCov * uCovGain );
+    covAlpha = mix( 1.0, uCovAlpha, smoothstep( 0.3, 1.0, op ) );
+#endif
+#ifdef HAIR_LASH
+    // Lashes: the lower row is a close-up detail (at broadcast size it would
+    // outline the eye); class in the lock channel (0 upper, 1 lower).
+    // Lid-margin shadow: where single lashes no longer resolve, the dense
+    // root zone of the upper row (lashes crossing, their shadow on the lid
+    // margin) reads as a soft darkening, not as a fan of separate lashes.
+    float lower = step( 0.5, vHairData2.w );
+    op *= 1.0 - lower * smoothstep( 0.45, 1.0, vHairFoot ) * 0.92;
+    op *= 1.0 + ( 1.0 - lower ) * 2.2 * hairFar() * ( 1.0 - smoothstep( 0.05, 0.5, t ) );
+#endif
+    diffuseColor.a = edge * tip * mix( 1.0, cov, covAlpha ) * op * uOpacityScale;
 }
 `;
 
@@ -317,17 +373,27 @@ reflectedLight.indirectDiffuse *= hairOcclusion * 0.85;
 reflectedLight.indirectSpecular *= hairOcclusion * hairOcclusion * 0.3 * ( 1.0 - 0.8 * uSkinOcclude );
 `;
 
-function createStrandMaterials(deformUniforms, uniforms, cacheKey, morph) {
+/**
+ * opts.blend: single hairs over skin or in front of the mass (brows, lashes,
+ * hairline and flyaway hairs) blend with true, width-proportional coverage
+ * (no depth write, drawn after the opaque mass and the eye overlays) instead
+ * of alpha-to-coverage, which quantises low coverage to a few MSAA samples.
+ * opts.defines: extra shader defines (HAIR_SCALP, HAIR_LASH).
+ */
+function createStrandMaterials(deformUniforms, uniforms, cacheKey, morph, opts = {}) {
     const material = new THREE.MeshPhysicalMaterial({
         color: 0xffffff,
         roughness: 0.6,
         metalness: 0,
         envMapIntensity: 0.45,
         side: THREE.DoubleSide,
-        alphaToCoverage: true,
-        alphaTest: 0.04
+        alphaToCoverage: !opts.blend,
+        alphaTest: opts.blend ? 0.002 : 0.04,
+        transparent: !!opts.blend,
+        depthWrite: !opts.blend,
+        forceSinglePass: true     // camera-facing ribbons: no back/front split pass
     });
-    const defines = morph ? { HAIR_MORPH: '' } : {};
+    const defines = Object.assign(morph ? { HAIR_MORPH: '' } : {}, opts.blend ? { HAIR_TRUE_COVERAGE: '' } : {}, opts.defines || {});
     patchHeadMaterial(material, deformUniforms, {
         cacheKey,
         defines,
@@ -964,27 +1030,35 @@ class StrandBuffer {
         while (!it.next().done);
     }
 
-    /** bakeOcclusion as a generator yielding every ~sliceMs of work. */
-    *bakeOcclusionStages(centre, strength, floor = 0.3, sliceMs = Infinity) {
-        const nv = this.nv;
-        if (!nv) return;
-        const P = this.pos;
+    /**
+     * bakeOcclusion as a generator yielding every ~sliceMs of work. `others`:
+     * further buffers of the same groom (split by material) that share the
+     * density grid and are baked with it.
+     */
+    *bakeOcclusionStages(centre, strength, floor = 0.3, sliceMs = Infinity, others = []) {
+        const bufs = [this, ...others].filter(b => b.nv);
+        if (!bufs.length) return;
         let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-        for (let v = 0; v < nv; v += 2) {
-            const x = P[v * 3], y = P[v * 3 + 1], z = P[v * 3 + 2];
-            if (x < minX) minX = x; if (x > maxX) maxX = x;
-            if (y < minY) minY = y; if (y > maxY) maxY = y;
-            if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+        for (const b of bufs) {
+            const P = b.pos;
+            for (let v = 0; v < b.nv; v += 2) {
+                const x = P[v * 3], y = P[v * 3 + 1], z = P[v * 3 + 2];
+                if (x < minX) minX = x; if (x > maxX) maxX = x;
+                if (y < minY) minY = y; if (y > maxY) maxY = y;
+                if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+            }
         }
         const ext = Math.max(maxX - minX, maxY - minY, maxZ - minZ, 1e-3);
         const cell = Math.max(0.0025, ext / 56);
         const nx = Math.ceil((maxX - minX) / cell) + 2, ny = Math.ceil((maxY - minY) / cell) + 2, nz = Math.ceil((maxZ - minZ) / cell) + 2;
         const grid = new Float32Array(nx * ny * nz);
-        const H = this.hair;
         const ic = 1 / cell;
-        for (let v = 0; v < nv; v += 2) {
-            const i = ((P[v * 3] - minX) * ic) | 0, j = ((P[v * 3 + 1] - minY) * ic) | 0, k = ((P[v * 3 + 2] - minZ) * ic) | 0;
-            grid[(k * ny + j) * nx + i] += H[v * 4 + 3];
+        for (const b of bufs) {
+            const P = b.pos, H = b.hair;
+            for (let v = 0; v < b.nv; v += 2) {
+                const i = ((P[v * 3] - minX) * ic) | 0, j = ((P[v * 3 + 1] - minY) * ic) | 0, k = ((P[v * 3 + 2] - minZ) * ic) | 0;
+                grid[(k * ny + j) * nx + i] += H[v * 4 + 3];
+            }
         }
         let sum = 0, occupied = 0;
         for (let c = 0; c < grid.length; c++) if (grid[c] > 0) { sum += grid[c]; occupied++; }
@@ -993,26 +1067,29 @@ class StrandBuffer {
         const steps = 6;
         const cx = centre.x, cy = centre.y - 0.03, cz = centre.z;
         let sliceStart = performance.now();
-        for (let v = 0; v < nv; v += 2) {
-            if ((v & 4095) === 4094 && performance.now() - sliceStart > sliceMs) {
-                yield;
-                sliceStart = performance.now();
+        for (const b of bufs) {
+            const P = b.pos, B = b.hair2;
+            for (let v = 0; v < b.nv; v += 2) {
+                if ((v & 4095) === 4094 && performance.now() - sliceStart > sliceMs) {
+                    yield;
+                    sliceStart = performance.now();
+                }
+                const x = P[v * 3] - minX, y = P[v * 3 + 1] - minY, z = P[v * 3 + 2] - minZ;
+                let dx = P[v * 3] - cx, dy = P[v * 3 + 1] - cy, dz = P[v * 3 + 2] - cz;
+                const l = cell * 0.95 / (Math.sqrt(dx * dx + dy * dy + dz * dz) || 1);
+                dx *= l; dy *= l; dz *= l;
+                let acc = 0;
+                for (let s = 1; s <= steps; s++) {
+                    const fx = (x + dx * s) * ic, fy = (y + dy * s) * ic, fz = (z + dz * s) * ic;
+                    if (fx < 0 || fy < 0 || fz < 0 || fx >= nx || fy >= ny || fz >= nz) break;
+                    acc += grid[((fz | 0) * ny + (fy | 0)) * nx + (fx | 0)];
+                }
+                // (Multiplies the strand's own starting occlusion, see add().)
+                const occ = (floor + (1 - floor) * Math.exp(-acc * k0)) * B[v * 4] / 255;
+                const q = Math.round(occ * 255);
+                B[v * 4] = q;
+                B[v * 4 + 4] = q;
             }
-            const x = P[v * 3] - minX, y = P[v * 3 + 1] - minY, z = P[v * 3 + 2] - minZ;
-            let dx = P[v * 3] - cx, dy = P[v * 3 + 1] - cy, dz = P[v * 3 + 2] - cz;
-            const l = cell * 0.95 / (Math.sqrt(dx * dx + dy * dy + dz * dz) || 1);
-            dx *= l; dy *= l; dz *= l;
-            let acc = 0;
-            for (let s = 1; s <= steps; s++) {
-                const fx = (x + dx * s) * ic, fy = (y + dy * s) * ic, fz = (z + dz * s) * ic;
-                if (fx < 0 || fy < 0 || fz < 0 || fx >= nx || fy >= ny || fz >= nz) break;
-                acc += grid[((fz | 0) * ny + (fy | 0)) * nx + (fx | 0)];
-            }
-            // (Multiplies the strand's own starting occlusion, see add().)
-            const occ = (floor + (1 - floor) * Math.exp(-acc * k0)) * this.hair2[v * 4] / 255;
-            const q = Math.round(occ * 255);
-            this.hair2[v * 4] = q;
-            this.hair2[v * 4 + 4] = q;
         }
     }
 }
@@ -1451,6 +1528,8 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
     const segsFor = L => Math.max(3, Math.min(isLong ? 12 : 10, Math.round(L / CM / (isLong ? 3.0 : 0.8)) + 2));
     const extra = isGather ? (style === 'updo' ? 5200 : 7000) * quality : 0;
     const buffer = new StrandBuffer(Math.round((roots.count + extra + 2000) * (isLong ? 17 : isGather ? 15 : 11)), null, 'scalp');
+    // Hairline, mass-edge and flyaway hairs (blended, true coverage).
+    const fine = new StrandBuffer(Math.round((roots.count * 0.3 + 1000) * (isLong ? 9 : 8)), null, 'scalpFine');
     const volume = (rec.vol * CM) * (0.6 + 0.6 * (hair.volume || 0.8));
     const gatherM = rec.gather ? [rec.gather[0] * CM, rec.gather[1] * CM, rec.gather[2] * CM] : null;
     const eyeY = (ctx.eyes[0].y + ctx.eyes[1].y) / 2;
@@ -1509,8 +1588,13 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
         opts.wave = wave * (lCm > 8 ? 0.0055 : 0.0012) * (0.6 + 0.8 * rng());
         opts.waveFreq = (lCm > 8 ? 2.2 : 1.2) * Math.PI * (1 + (hair.curl || 0)) * (lCm / 10 + 0.6);
         opts.wavePhase = rng() * Math.PI * 2;
+        // Opacity attribute: thin vellus hairs and the outer edge of the
+        // mass (low root density) are more transparent and, in the shader,
+        // get true width coverage instead of the dense-mass boost.
+        edgeOpacity = (1 - 0.5 * vellus) * (1 - 0.25 * (1 - smoothstep(0.3, 0.85, d)));
         return vellus;
     };
+    let edgeOpacity = 1;
 
     // ---- guides
     const isShort = rec.top !== undefined && rec.top < 1.2;
@@ -1544,7 +1628,7 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
         const rnd = rng();
         const white = strandWhite(rng, greyAt(persona, a.g));
         let w = width * (0.75 + 0.5 * rng()) * (1 - 0.5 * vellus);
-        let opacity = 1 - 0.6 * vellus;
+        let opacity = edgeOpacity;
         const fly = rng() < flyFrac;
         const guide = isShort ? null : guides.nearest(a.p[0], a.p[1], a.p[2]);
         let count;
@@ -1604,7 +1688,7 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
                 _pts[i * 3 + 2] += (az + a.n[2] * 0.8) * e;
             }
             w *= 0.7;
-            opacity *= 0.75;
+            opacity *= 0.55;
         }
         // Depth between locks: strands at a lock's edge and in the under
         // layer are seen deeper in the mass, so they start out darker.
@@ -1613,7 +1697,8 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
             const rr = len3(a.p[0] - guide.x, a.p[1] - guide.y, a.p[2] - guide.z) / 0.0055;
             occ = (1 - 0.22 * smoothstep(0.35, 1.0, rr)) * (1 - 0.12 * (1 - layer));
         }
-        buffer.add(_pts, count, a.n, rnd, w, white, opacity, null, guide ? guide.lock : rng(), occ);
+        const target = opacity < 0.97 && fine.nv / 2 + count <= fine.maxPoints ? fine : buffer;
+        target.add(_pts, count, a.n, rnd, w, white, opacity, null, guide ? guide.lock : rng(), occ);
     }
 
     // ---- bun / ponytail mass
@@ -1661,11 +1746,17 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
     }
     yield;
     // Long hair: softer self-shadowing so locks do not read as dark-edged cords.
-    yield* buffer.bakeOcclusionStages(ctx.skull.centre, isLong ? 0.45 : 0.75, isLong ? 0.48 : 0.38, sliceMs);
+    yield* buffer.bakeOcclusionStages(ctx.skull.centre, isLong ? 0.45 : 0.75, isLong ? 0.48 : 0.38, sliceMs, [fine]);
     yield;
     const lodCounts = buffer.shuffleForLod(persona.seed ^ 0x10d5eed, LOD_FRACTIONS.scalp);
+    const fineCounts = fine.shuffleForLod(persona.seed ^ 0xf1e5, LOD_FRACTIONS.scalp);
     const geo = buffer.toGeometry();
-    if (geo) geo.userData.lodCounts = lodCounts;
+    if (geo) {
+        geo.userData.lodCounts = lodCounts;
+        const fineGeo = fine.toGeometry();
+        if (fineGeo) fineGeo.userData.lodCounts = fineCounts;
+        geo.userData.fine = fineGeo;
+    }
     return geo;
 }
 
@@ -1682,7 +1773,9 @@ function buildHairCap(ctx, persona, morph) {
     for (let v = 0; v < skinEnd; v++) {
         const d = density(genericCm[v * 3], genericCm[v * 3 + 1], genericCm[v * 3 + 2]);
         // The cap fades in behind the strand hairline (no painted edge).
-        cover[v] = Math.pow(smoothstep(0.12, 0.95, d), style === 'buzz' ? 2.0 : 1.5) * capScale;
+        // (Starts later than the strands: the fine hairline hairs in front of
+        // the mass lie on skin, not on a painted undercoat.)
+        cover[v] = Math.pow(smoothstep(0.18, 0.97, d), style === 'buzz' ? 2.0 : 1.5) * capScale;
     }
     const used = new Int32Array(skinEnd).fill(-1);
     const idx = [];
@@ -1784,7 +1877,9 @@ function buildBrows(ctx, persona, morph, quality) {
         const core = 1 - smoothstep(half * 0.1, half * 1.35, r.d);
         const tail = 1 - smoothstep(0.7, 1.0, r.t) * (1 - brows.tail * 0.6);
         const medial = smoothstep(0.85, 1.5, Math.abs(x));
-        return core * tail * medial;
+        // Natural gradient: densest just lateral of the head, sparse tail.
+        const grad = 1 - 0.45 * smoothstep(0.3, 1.0, r.t);
+        return core * tail * medial * grad;
     };
     // (Grey brows: fewer, coarser hairs, so individual hairs read.)
     const target = Math.round((330 + 260 * thick) * (persona.female ? 2.3 : 3.0) * quality * brows.density * (1 - 0.3 * (persona.hair.grey || 0)));
@@ -1810,7 +1905,7 @@ function buildBrows(ctx, persona, morph, quality) {
         let dx = side * (0.25 + 0.75 * (1 - head));
         // (Men: weaker convergence, so the brow stays full rather than
         // combing into a thin line.)
-        const conv = male ? 0.6 : 1;
+        const conv = male ? 0.5 : 0.7;
         let dy = head * 1.0 + (1 - head) * (below ? (0.35 * off + 0.08) * conv : (-0.3 * off - 0.05) * conv);
         if (t > 0.65) dy -= (t - 0.65) * 1.1;
         let dz = 0.1;
@@ -1848,7 +1943,9 @@ function buildBrows(ctx, persona, morph, quality) {
         anchors.s[0] = morph.slot(a.i0); anchors.s[1] = morph.slot(a.i1); anchors.s[2] = morph.slot(a.i2); anchors.s[3] = 0;
         anchors.w[0] = a.w0; anchors.w[1] = a.w1; anchors.w[2] = a.w2; anchors.w[3] = 0;
         const white = rng() < greyP ? 1 : 0;
-        buffer.add(_pts, segs + 1, n, rng(), (0.8 + 0.4 * rng()) * (unruly ? 1.2 : 1) * (1 - 0.35 * off), white, 1 - 0.7 * Math.pow(off, 1.5), anchors);
+        // Edge hairs only a little finer and fainter: the brow keeps its full
+        // height as a soft band instead of collapsing into a drawn line.
+        buffer.add(_pts, segs + 1, n, rng(), (0.8 + 0.4 * rng()) * (unruly ? 1.2 : 1) * (1 - 0.2 * off), white, 1 - 0.45 * off * off, anchors);
     }
     buffer.bakeOcclusion(ctx.skull.centre, 0.25, 0.65);
     return buffer.toGeometry();
@@ -1893,11 +1990,12 @@ function buildLashes(ctx, persona, morph, quality) {
                 rx /= rl; ry /= rl; rz /= rl;
                 const lateral = u;
                 const profile = Math.sin(Math.PI * Math.min(1, 0.12 + u * 0.95));
-                let len = (upper ? (0.55 + 0.45 * profile) * 0.95 : (0.35 + 0.35 * profile) * 0.6) * (0.8 + 0.35 * rng()) * lp.length * CM;
-                if (!upper && rng() < 0.25) len *= 0.5;
+                // Irregular lengths: mixed generations of lashes, some short.
+                let len = (upper ? (0.55 + 0.45 * profile) * 0.86 : (0.35 + 0.35 * profile) * 0.55) * (0.68 + 0.45 * rng()) * lp.length * CM;
+                if (rng() < (upper ? 0.18 : 0.3)) len *= 0.45 + 0.2 * rng();
                 const segs = upper ? 6 : 4;
                 const seg = len / segs;
-                let dx = rx * 0.55 + sideX * lateral * 0.25, dy = upper ? 0.05 + ry * 0.5 : -0.25 + ry * 0.5, dz = 0.9 + rz * 0.3;
+                let dx = rx * 0.55 + sideX * lateral * 0.25 + (rng() - 0.5) * 0.22, dy = (upper ? 0.05 + ry * 0.5 : -0.25 + ry * 0.5) + (rng() - 0.5) * 0.12, dz = 0.9 + rz * 0.3;
                 let l = len3(dx, dy, dz);
                 dx /= l; dy /= l; dz /= l;
                 const curl = (upper ? 0.16 : -0.07) * (0.8 + 0.4 * rng());
@@ -1923,7 +2021,9 @@ function buildLashes(ctx, persona, morph, quality) {
                 anchors.w[0] = 1 - f; anchors.w[1] = f; anchors.w[2] = 0;
                 anchors.tipReach = 0.6;
                 const n = [rx, ry, rz];
-                buffer.add(_pts, segs + 1, n, rng(), upper ? 1.0 + 0.3 * rng() : 0.6 + 0.2 * rng(), 0, upper ? 1 : 0.7, anchors);
+                // Lock channel = row (0 upper, 1 lower): the shader fades the
+                // lower row out at broadcast size.
+                buffer.add(_pts, segs + 1, n, rng(), upper ? 0.85 + 0.35 * rng() : 0.6 + 0.2 * rng(), 0, upper ? 1 : 0.7, anchors, upper ? 0 : 1);
             }
         }
     }
@@ -2102,15 +2202,18 @@ export class HairSystem {
     constructor(deformUniforms, influences) {
         this.deformUniforms = deformUniforms;
         this.influences = influences;
-        this.scalp = createStrandMaterials(deformUniforms, createStrandUniforms(), 'hair', false);
-        this.brow = createStrandMaterials(deformUniforms, createStrandUniforms(), 'brow', true);
+        this.scalp = createStrandMaterials(deformUniforms, createStrandUniforms(), 'hair', false, { defines: { HAIR_SCALP: '' } });
+        // Hairline, mass-edge and flyaway hairs: same look (shared uniforms),
+        // blended with true coverage in front of the mass.
+        this.scalpFine = createStrandMaterials(deformUniforms, this.scalp.uniforms, 'hair-fine', false, { blend: true, defines: { HAIR_SCALP: '' } });
+        this.brow = createStrandMaterials(deformUniforms, createStrandUniforms(), 'brow', true, { blend: true });
         this.beard = createStrandMaterials(deformUniforms, createStrandUniforms(), 'beard', true);
         this.stubble = createStrandMaterials(deformUniforms, createStrandUniforms(), 'stubble', true);
         // Stubble blends (sorted with the skin, no depth write) instead of
         // alpha-to-coverage: low coverage then reads as a soft shadow, not as
         // dithered dots.
         Object.assign(this.stubble.material, { alphaToCoverage: false, transparent: true, depthWrite: false, alphaTest: 0.005 });
-        this.lash = createStrandMaterials(deformUniforms, createStrandUniforms(), 'lash', true);
+        this.lash = createStrandMaterials(deformUniforms, createStrandUniforms(), 'lash', true, { blend: true, defines: { HAIR_LASH: '' } });
         this.capUniforms = {
             uCapColor: { value: new THREE.Color(0.03, 0.025, 0.02) },
             uCapStrength: { value: 0.85 },
@@ -2168,6 +2271,7 @@ export class HairSystem {
         sc.uSkinOcclude.value = shortCut ? 0.6 : 0.25;
         sc.uSpecMax.value = shortCut ? 0.06 : 0.07;
         sc.uCovAlpha.value = longStyle ? 0.3 : 0.45;
+        sc.uCovGain.value = 2;
         sc.uGreyBlend.value = Math.min(longStyle ? 0.85 : 0.7, hair.grey * (longStyle ? 1.3 : 0.9));
         sc.uTaper.value = longStyle ? 0.22 : 0.25;     // fine tapered ends (density carries the mass)
 
@@ -2240,12 +2344,15 @@ export class HairSystem {
         // Grey brows: warm, muted salt and pepper (individual white hairs
         // among pigmented ones), never a pale band brighter than the skin.
         bu.uHairWhite.value.copy(white).multiplyScalar(0.34).multiply(new THREE.Color(1.1, 1.0, 0.84));
-        bu.uHairWidth.value = (persona.female ? 0.00007 : 0.00009) * (1 + 0.2 * hair.grey);
+        // True-coverage brows: real brow hair diameters (coarser than scalp
+        // vellus); the soft fill at distance comes from coverage, not a boost.
+        bu.uHairWidth.value = (persona.female ? 0.0001 : 0.00012) * (1 + 0.2 * hair.grey);
         bu.uSpecStrength.value = 0.08;
         bu.uSpecPower.value = 40;
         bu.uRootDark.value = 0.7;
         bu.uTaper.value = 0.2;
-        bu.uCovAlpha.value = 0.55;     // fine hairs stay soft (no pencil line)
+        bu.uCovGain.value = 3.0;       // each ribbon stands for a few hairs (overlap, shadow)
+        bu.uCovGainFar.value = persona.female ? 0.45 : 0.8;
         bu.uTransmission.value = 0.1;
         bu.uSkinOcclude.value = 1;
         bu.uSpecMax.value = 0.03;
@@ -2261,7 +2368,8 @@ export class HairSystem {
         lu.uSpecStrength.value = 0.25;
         lu.uSpecPower.value = 80;
         lu.uRootDark.value = 1;
-        lu.uCovAlpha.value = 0.45;
+        lu.uCovGain.value = 1.3;
+        lu.uCovGainFar.value = 0.5;
         lu.uVariation.value = 0.2;
         lu.uTransmission.value = 0.1;
         lu.uSkinOcclude.value = 0.3;
@@ -2279,7 +2387,9 @@ export class HairSystem {
             if (s.uScalpCoverage) s.uScalpCoverage.value = 0;     // replaced by the hair cap
             if (s.uBrowColor) s.uBrowColor.value.copy(browC);
             if (s.uBrowThreshold) s.uBrowThreshold.value = (persona.female ? 0.7 : 0.62) - persona.brows.thickness * 0.2;
-            if (s.uBrowDensity) s.uBrowDensity.value = (persona.female ? 0.14 : 0.28) + persona.brows.density * (persona.female ? 0.14 : 0.22);
+            // (Painted follicle shading under the strands: filtered, so it
+            // carries part of the brow tone at distance without aliasing.)
+            if (s.uBrowDensity) s.uBrowDensity.value = 1.35 * ((persona.female ? 0.14 : 0.28) + persona.brows.density * (persona.female ? 0.14 : 0.22));
             if (s.uBeardDensity) {
                 s.uBeardDensity.value = fh.style === 'none' ? (persona.female ? 0 : 0.2 + 0.15 * persona.ageT)
                     : fh.style === 'stubble' ? 0.7 + fh.density * 0.25 : fh.style === 'mustache' ? 0.3 : fh.style === 'goatee' ? 0.45 : 0.95;
@@ -2417,9 +2527,12 @@ export class HairSystem {
             cap.onBeforeRender = onBefore;
             meshes.push(cap);
         }
+        // Blended grooms draw after the hair cap (1) and the eye overlays (2),
+        // before glasses lenses (4): they write no depth.
         add(scalpGeo, this.scalp, 'hair');
-        add(browGeo, this.brow, 'brows', { cast: false, morphing: true });
-        add(lashGeo, this.lash, 'lashes', { cast: false, morphing: true });
+        add(scalpGeo && scalpGeo.userData.fine, this.scalpFine, 'hair-fine', { cast: false, order: 3 });
+        add(browGeo, this.brow, 'brows', { cast: false, morphing: true, order: 3 });
+        add(lashGeo, this.lash, 'lashes', { cast: false, morphing: true, order: 3 });
         add(beardGeo, this.beard, 'beard', { morphing: true });
         add(stubbleGeo, this.stubble, 'stubble', { cast: false, morphing: true });
         this.lastTimings = timings;
@@ -2427,7 +2540,7 @@ export class HairSystem {
     }
 
     dispose() {
-        for (const m of [this.scalp, this.brow, this.beard, this.stubble, this.lash]) {
+        for (const m of [this.scalp, this.scalpFine, this.brow, this.beard, this.stubble, this.lash]) {
             m.material.dispose();
             m.depth.dispose();
         }

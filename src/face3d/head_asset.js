@@ -88,6 +88,197 @@ export class HeadAsset {
         this.expressionNames = meta.expressions.map(e => e.name);
         this._expressionIndex = new Map(this.expressionNames.map((name, i) => [name, i]));
         this.landmarks = meta.landmarks;
+        this._refine();
+    }
+
+    /**
+     * Adaptive one-level subdivision of the regions that read polygonal in
+     * close-up (lips and the inner lip edge, nostrils and nose tip, eyelids,
+     * Triangles there are split 1:4 and their
+     * neighbours 1:2 / 1:3 (red-green refinement), so the mesh stays
+     * crack-free. New vertices use the interpolating butterfly stencil on
+     * the welded topology: original vertices keep their positions and
+     * indices, so everything that addresses source vertices (sculpting,
+     * landmarks, hair roots, wardrobe, identity modes) is unaffected. The
+     * stencil is linear, so identity bakes and expression deltas of the new
+     * vertices are the same weighted sums of original vertices.
+     *
+     * Only the render topology changes: `vertexCount`, `indices`, `uvs`,
+     * `part`, `ao`, `source` describe the refined mesh; render vertex i <
+     * `baseVertexCount` is the original one. New source ids start at
+     * `sourceCount` and are only meaningful inside this class.
+     */
+    _refine() {
+        const n0 = this.vertexCount;
+        const S0 = this.sourceCount;
+        const P = this.sourcePositions;
+        const tri = this.sourceTriangles;
+        const triCount = tri.length / 3;
+        const edgeKey = (a, b) => a < b ? a * S0 + b : b * S0 + a;
+        // Welded edge -> opposite vertices (manifold edges have two).
+        const opp = new Map();
+        for (let t = 0; t < triCount; t++) {
+            for (let k = 0; k < 3; k++) {
+                const a = tri[t * 3 + k], b = tri[t * 3 + (k + 1) % 3], c = tri[t * 3 + (k + 2) % 3];
+                const key = edgeKey(a, b);
+                const list = opp.get(key);
+                if (list) list.push(c); else opp.set(key, [c]);
+            }
+        }
+        // Region selection on the neutral head (metres, source coordinates).
+        const selected = new Uint8Array(triCount);
+        const groupOfIndex = new Uint8Array(triCount);
+        this.meta.groups.forEach((g, gi) => groupOfIndex.fill(gi, g.start / 3, (g.start + g.count) / 3));
+        const skinGroup = this.meta.groups.findIndex(g => g.name === 'skin');
+        const mouthGroup = this.meta.groups.findIndex(g => g.name === 'mouth');
+        for (let t = 0; t < triCount; t++) {
+            const gi = groupOfIndex[t];
+            if (gi !== skinGroup && gi !== mouthGroup) continue;
+            let x = 0, y = 0, z = 0;
+            for (let k = 0; k < 3; k++) {
+                const v = tri[t * 3 + k] * 3;
+                x += P[v]; y += P[v + 1]; z += P[v + 2];
+            }
+            x = Math.abs(x / 3); y /= 3; z /= 3;
+            let hit;
+            if (gi === mouthGroup) hit = z > 0.1 && x < 0.03 && y > -0.05 && y < -0.018;          // inner lip edge
+            else {
+                hit = (x < 0.034 && y > -0.05 && y < -0.012 && z > 0.096)                         // lips and mouth corners
+                    || (x < 0.022 && y > -0.012 && y < 0.012 && z > 0.106)                         // nose tip, alae, nostrils
+                    || (x > 0.013 && x < 0.048 && y > 0.018 && y < 0.042 && z > 0.082);            // lid margins
+            }
+            if (hit) selected[t] = 1;
+        }
+        // Edges to split: every edge of a selected triangle.
+        const split = new Map();          // welded edge key -> new source id
+        const stencils = [];              // per new source vertex: [src, w, src, w, ...]
+        const findOpp = (a, b, notV) => {
+            const list = opp.get(edgeKey(a, b));
+            if (!list || list.length !== 2) return -1;
+            return list[0] === notV ? list[1] : list[1] === notV ? list[0] : -1;
+        };
+        for (let t = 0; t < triCount; t++) {
+            if (!selected[t]) continue;
+            for (let k = 0; k < 3; k++) {
+                const a = tri[t * 3 + k], b = tri[t * 3 + (k + 1) % 3];
+                const key = edgeKey(a, b);
+                if (split.has(key)) continue;
+                split.set(key, S0 + stencils.length);
+                const list = opp.get(key);
+                let st = [a, 0.5, b, 0.5];
+                if (list && list.length === 2) {
+                    const [c, d] = list;
+                    // Butterfly wings: across the four outer edges of the two triangles.
+                    const w = [findOpp(a, c, b), findOpp(b, c, a), findOpp(a, d, b), findOpp(b, d, a)];
+                    if (w.every(v => v >= 0)) {
+                        st = [a, 0.5, b, 0.5, c, 0.125, d, 0.125, w[0], -0.0625, w[1], -0.0625, w[2], -0.0625, w[3], -0.0625];
+                    }
+                }
+                stencils.push(st);
+            }
+        }
+        const S1 = S0 + stencils.length;
+
+        // Render topology: new render vertex per (render edge, split welded edge);
+        // UV seams give several render vertices for one new source vertex.
+        const idx = this.indices;
+        const renderNew = new Map();      // render edge key -> new render index
+        const newSource = [];
+        const newEnds = [];
+        const rKey = (a, b) => a < b ? a * n0 + b : b * n0 + a;
+        const midOf = (ra, rb) => {
+            const key = rKey(ra, rb);
+            let r = renderNew.get(key);
+            if (r === undefined) {
+                r = n0 + newSource.length;
+                renderNew.set(key, r);
+                newSource.push(split.get(edgeKey(this.source[ra], this.source[rb])));
+                newEnds.push(ra, rb);
+            }
+            return r;
+        };
+        const groups = this.meta.groups.map(g => ({ name: g.name, tris: [] }));
+        for (let t = 0; t < triCount; t++) {
+            const out = groups[groupOfIndex[t]].tris;
+            const r = [idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2]];
+            const s = r.map(v => this.source[v]);
+            const m = [0, 1, 2].map(k => split.has(edgeKey(s[k], s[(k + 1) % 3])) ? midOf(r[k], r[(k + 1) % 3]) : -1);
+            const cnt = (m[0] >= 0) + (m[1] >= 0) + (m[2] >= 0);
+            if (cnt === 0) {
+                out.push(r[0], r[1], r[2]);
+            } else if (cnt === 3) {
+                out.push(r[0], m[0], m[2], m[0], r[1], m[1], m[2], m[1], r[2], m[0], m[1], m[2]);
+            } else if (cnt === 1) {
+                const k = m.findIndex(v => v >= 0);
+                const a = r[k], b = r[(k + 1) % 3], c = r[(k + 2) % 3];
+                out.push(a, m[k], c, m[k], b, c);
+            } else {
+                // Two split edges: the unsplit edge is k; corner opposite it is c.
+                const k = m.findIndex(v => v < 0);
+                const a = r[k], b = r[(k + 1) % 3], c = r[(k + 2) % 3];
+                const mbc = m[(k + 1) % 3], mca = m[(k + 2) % 3];
+                out.push(mca, mbc, c, a, b, mbc, a, mbc, mca);
+            }
+        }
+        const n1 = n0 + newSource.length;
+        const indices = new Uint32Array(groups.reduce((sum, g) => sum + g.tris.length, 0));
+        let o = 0;
+        this.refinedGroups = groups.map(g => {
+            const start = o;
+            indices.set(g.tris, o);
+            o += g.tris.length;
+            return { name: g.name, start, count: g.tris.length };
+        });
+        const grow = (arr, size) => { const a = new arr.constructor(size); a.set(arr); return a; };
+        const uvs = grow(this.uvs, n1 * 2);
+        const part = grow(this.part, n1);
+        const ao = grow(this.ao, n1);
+        const source = grow(this.source, n1);
+        for (let i = 0; i < newSource.length; i++) {
+            const r = n0 + i, a = newEnds[i * 2], b = newEnds[i * 2 + 1];
+            uvs[r * 2] = (uvs[a * 2] + uvs[b * 2]) * 0.5;
+            uvs[r * 2 + 1] = (uvs[a * 2 + 1] + uvs[b * 2 + 1]) * 0.5;
+            part[r] = part[a] === part[b] ? part[a] : Math.min(part[a], part[b]);
+            ao[r] = (ao[a] + ao[b] + 1) >> 1;
+            source[r] = newSource[i];
+        }
+        this.baseVertexCount = n0;
+        this.vertexCount = n1;
+        this.indices = indices;
+        this.uvs = uvs;
+        this.part = part;
+        this.ao = ao;
+        this.source = source;
+        this.refinedSourceCount = S1;
+        // Flattened stencils for fast evaluation.
+        const off = new Uint32Array(stencils.length + 1);
+        for (let i = 0; i < stencils.length; i++) off[i + 1] = off[i] + stencils[i].length / 2;
+        const sv = new Uint32Array(off[stencils.length]);
+        const sw = new Float32Array(off[stencils.length]);
+        stencils.forEach((st, i) => { for (let k = 0; k < st.length; k += 2) { sv[off[i] + k / 2] = st[k]; sw[off[i] + k / 2] = st[k + 1]; } });
+        this._stencil = { off, sv, sw };
+        // Welded refined triangles for normals.
+        this.refinedTriangles = new Uint32Array(indices.length);
+        for (let i = 0; i < indices.length; i++) this.refinedTriangles[i] = source[indices[i]];
+        this.refineStats = { selectedTriangles: selected.reduce((a, b) => a + b, 0), newSourceVertices: stencils.length, renderVertices: n1, baseRenderVertices: n0, triangles: indices.length / 3, baseTriangles: triCount };
+    }
+
+    /** Source-space array (3 floats per vertex) extended to the refined vertex set. */
+    refineSource(src) {
+        const S0 = this.sourceCount;
+        const out = new Float32Array(this.refinedSourceCount * 3);
+        out.set(src.subarray(0, S0 * 3));
+        const { off, sv, sw } = this._stencil;
+        for (let i = 0; i < off.length - 1; i++) {
+            let x = 0, y = 0, z = 0;
+            for (let k = off[i]; k < off[i + 1]; k++) {
+                const v = sv[k] * 3, w = sw[k];
+                x += src[v] * w; y += src[v + 1] * w; z += src[v + 2] * w;
+            }
+            const d = (S0 + i) * 3;
+            out[d] = x; out[d + 1] = y; out[d + 2] = z;
+        }
+        return out;
     }
 
     expressionIndex(name) {
@@ -114,19 +305,20 @@ export class HeadAsset {
     createGeometry() {
         const n = this.vertexCount;
         const geometry = new THREE.BufferGeometry();
-        geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(this.renderPositions), 3));
-        geometry.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(this.renderNormals), 3));
+        geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+        geometry.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
         geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(this.uvs), 2));
         const partF = new Float32Array(n);
         for (let i = 0; i < n; i++) partF[i] = this.part[i];
         geometry.setAttribute('aPart', new THREE.BufferAttribute(partF, 1));
         geometry.setAttribute('aAo', new THREE.BufferAttribute(new Uint8Array(this.ao), 1, true));
         geometry.setIndex(new THREE.BufferAttribute(new Uint32Array(this.indices), 1));
-        for (const g of this.meta.groups) geometry.addGroup(g.start, g.count, this.meta.groups.indexOf(g));
-        geometry.userData.groupNames = this.meta.groups.map(g => g.name);
+        this.refinedGroups.forEach((g, gi) => geometry.addGroup(g.start, g.count, gi));
+        geometry.userData.groupNames = this.refinedGroups.map(g => g.name);
 
+        this.applyToGeometry(geometry, this.sourcePositions);
         // Map source vertex -> list of render vertices (UV seams duplicate vertices).
-        const firstRender = new Int32Array(this.sourceCount).fill(-1);
+        const firstRender = new Int32Array(this.refinedSourceCount).fill(-1);
         const nextRender = new Int32Array(n).fill(-1);
         for (let i = n - 1; i >= 0; i--) {
             const s = this.source[i];
@@ -135,22 +327,36 @@ export class HeadAsset {
         }
         const morphPos = [];
         const morphNrm = [];
+        const S0 = this.sourceCount;
+        const S1 = this.refinedSourceCount;
+        const dPos = new Float32Array(S0 * 3);
+        const dNrm = new Float32Array(S0 * 3);
         for (const e of this.meta.expressions) {
             const verts = new Uint32Array(this.buffer, e.vertices, e.count);
             const deltas = new Int16Array(this.buffer, e.deltas, e.count * 3);
             const ndeltas = new Int8Array(this.buffer, e.normals, e.count * 3);
             const p = new Float32Array(n * 3);
             const q = new Float32Array(n * 3);
+            dPos.fill(0);
+            dNrm.fill(0);
             for (let k = 0; k < e.count; k++) {
-                const dx = deltas[k * 3] * e.scale;
-                const dy = deltas[k * 3 + 1] * e.scale;
-                const dz = deltas[k * 3 + 2] * e.scale;
-                const nx = ndeltas[k * 3] * (2 / 127);
-                const ny = ndeltas[k * 3 + 1] * (2 / 127);
-                const nz = ndeltas[k * 3 + 2] * (2 / 127);
-                for (let r = firstRender[verts[k]]; r >= 0; r = nextRender[r]) {
-                    p[r * 3] = dx; p[r * 3 + 1] = dy; p[r * 3 + 2] = dz;
-                    q[r * 3] = nx; q[r * 3 + 1] = ny; q[r * 3 + 2] = nz;
+                const v = verts[k] * 3;
+                dPos[v] = deltas[k * 3] * e.scale;
+                dPos[v + 1] = deltas[k * 3 + 1] * e.scale;
+                dPos[v + 2] = deltas[k * 3 + 2] * e.scale;
+                dNrm[v] = ndeltas[k * 3] * (2 / 127);
+                dNrm[v + 1] = ndeltas[k * 3 + 1] * (2 / 127);
+                dNrm[v + 2] = ndeltas[k * 3 + 2] * (2 / 127);
+            }
+            // Same linear stencil as the positions (normal deltas: approximate).
+            const rp = this.refineSource(dPos);
+            const rn = this.refineSource(dNrm);
+            for (let sv = 0; sv < S1; sv++) {
+                if (sv < S0 && dPos[sv * 3] === 0 && dPos[sv * 3 + 1] === 0 && dPos[sv * 3 + 2] === 0 && dNrm[sv * 3] === 0 && dNrm[sv * 3 + 1] === 0 && dNrm[sv * 3 + 2] === 0) continue;
+                const o3 = sv * 3;
+                for (let r = firstRender[sv]; r >= 0; r = nextRender[r]) {
+                    p[r * 3] = rp[o3]; p[r * 3 + 1] = rp[o3 + 1]; p[r * 3 + 2] = rp[o3 + 2];
+                    q[r * 3] = rn[o3]; q[r * 3 + 1] = rn[o3 + 1]; q[r * 3 + 2] = rn[o3 + 2];
                 }
             }
             const pa = new THREE.BufferAttribute(p, 3);
@@ -185,9 +391,9 @@ export class HeadAsset {
         return out;
     }
 
-    sourceNormals(sourcePositions) {
+    sourceNormals(sourcePositions, triangles = this.sourceTriangles) {
         const normals = new Float32Array(sourcePositions.length);
-        const t = this.sourceTriangles;
+        const t = triangles;
         const p = sourcePositions;
         for (let i = 0; i < t.length; i += 3) {
             const a = t[i] * 3, b = t[i + 1] * 3, c = t[i + 2] * 3;
@@ -209,17 +415,22 @@ export class HeadAsset {
 
     /** Writes baked source positions (+ normals) into the render geometry. */
     applyToGeometry(geometry, sourcePositions) {
+        // Render normals come from the refined triangles so the subdivided
+        // surface shades smoothly; the returned normals are the original
+        // topology's (the values hair and wardrobe work with).
         const normals = this.sourceNormals(sourcePositions);
+        const refined = this.refineSource(sourcePositions);
+        const rNormals = this.sourceNormals(refined, this.refinedTriangles);
         const pos = geometry.attributes.position.array;
         const nrm = geometry.attributes.normal.array;
         for (let i = 0; i < this.vertexCount; i++) {
             const s = this.source[i] * 3;
-            pos[i * 3] = sourcePositions[s];
-            pos[i * 3 + 1] = sourcePositions[s + 1];
-            pos[i * 3 + 2] = sourcePositions[s + 2];
-            nrm[i * 3] = normals[s];
-            nrm[i * 3 + 1] = normals[s + 1];
-            nrm[i * 3 + 2] = normals[s + 2];
+            pos[i * 3] = refined[s];
+            pos[i * 3 + 1] = refined[s + 1];
+            pos[i * 3 + 2] = refined[s + 2];
+            nrm[i * 3] = rNormals[s];
+            nrm[i * 3 + 1] = rNormals[s + 1];
+            nrm[i * 3 + 2] = rNormals[s + 2];
         }
         geometry.attributes.position.needsUpdate = true;
         geometry.attributes.normal.needsUpdate = true;
