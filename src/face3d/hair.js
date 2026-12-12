@@ -78,7 +78,7 @@ function noise3(x, y, z) {
 
 const HAIRLINE_T = [0.0, 0.30, 0.52, 0.70, 0.86, 0.98, 1.06, 1.16, 1.30, 1.60, 1.95, 2.20, 2.50, Math.PI];
 // (Above the ear the hairline sits ~1 cm over the ear, not a bare band.)
-const HAIRLINE_Y = [11.6, 11.3, 10.2, 9.2, 7.6, 5.4, 3.6, 3.4, 6.0, 6.5, 5.9, 1.0, -4.4, -6.6];
+const HAIRLINE_Y = [11.6, 11.3, 10.2, 9.2, 7.6, 5.4, 3.6, 3.4, 6.4, 6.5, 5.9, 1.0, -4.4, -6.6];
 
 /** Scalp field (0..1, 0.5 = nominal hairline) at a generic-head point in cm. */
 export function scalpField(x, y, z) {
@@ -1135,8 +1135,8 @@ const STYLE_RECIPES = {
     bob: { end: -6.5, vol: 0.45, lift: 0.15, stiff: 0.32, clump: 0.28, count: 58000, curlUnder: 1 },
     shoulder: { end: -17, vol: 0.36, lift: 0.12, stiff: 0.32, clump: 0.36, count: 56000, curlUnder: 0.4 },
     long: { end: -25, vol: 0.34, lift: 0.11, stiff: 0.32, clump: 0.36, count: 54000, curlUnder: 0.2 },
-    updo: { gather: [0, 9.6, -9.4], vol: 0.55, lift: 0.15, stiff: 0.45, clump: 0.55, count: 38000 },
-    ponytail: { gather: [0, 7.4, -9.6], vol: 0.5, lift: 0.14, stiff: 0.45, clump: 0.55, count: 38000 }
+    updo: { gather: [0, 9.6, -9.4], vol: 0.55, lift: 0.15, stiff: 0.5, clump: 0.55, count: 38000 },
+    ponytail: { gather: [0, 7.4, -9.6], vol: 0.5, lift: 0.14, stiff: 0.5, clump: 0.55, count: 38000 }
 };
 
 const LONG_STYLES = new Set(['bob', 'shoulder', 'long']);
@@ -1336,15 +1336,19 @@ const _v3 = new THREE.Vector3();
  * Collision pushes (face, ear, torso) act on the coarse growth points and
  * leave visible polyline kinks; one relaxation pass removes the zigzag,
  * then Catmull-Rom midpoints are inserted only on segments next to a
- * corner sharper than ~11 degrees (straight hanging lengths stay cheap).
+ * corner sharper than ~17 degrees (at most 6 per strand; straight hanging
+ * lengths stay cheap).
  * Works in place on `p` (scratch-sized); returns the new point count.
  */
 function refineStrand(p, count, maxCount = 40) {
     if (count < 4) return count;
+    maxCount = Math.min(maxCount, count + 6);
     // Relaxation (root and first point fixed: they follow the scalp).
-    for (let i = 2; i < count - 1; i++) {
-        const o = i * 3;
-        for (let c = 0; c < 3; c++) p[o + c] += 0.3 * ((p[o - 3 + c] + p[o + 3 + c]) * 0.5 - p[o + c]);
+    for (let it = 0; it < 2; it++) {
+        for (let i = 2; i < count - 1; i++) {
+            const o = i * 3;
+            for (let c = 0; c < 3; c++) p[o + c] += 0.3 * ((p[o - 3 + c] + p[o + 3 + c]) * 0.5 - p[o + c]);
+        }
     }
     const bendAt = (q, n, i) => {
         if (i <= 0 || i >= n - 1) return 0;
@@ -1355,12 +1359,12 @@ function refineStrand(p, count, maxCount = 40) {
         return 1 - d;     // 1 - cos(angle)
     };
     let n = count;
-    for (let pass = 0; pass < 2; pass++) {
+    for (let pass = 0; pass < 1; pass++) {
         let m = 0, inserted = 0;
         for (let i = 0; i < n - 1; i++) {
             const o = i * 3;
             _pts2[m * 3] = p[o]; _pts2[m * 3 + 1] = p[o + 1]; _pts2[m * 3 + 2] = p[o + 2]; m++;
-            const sharp = Math.max(bendAt(p, n, i), bendAt(p, n, i + 1)) > 0.018;
+            const sharp = Math.max(bendAt(p, n, i), bendAt(p, n, i + 1)) > 0.045;
             if (sharp && n + inserted < maxCount) {
                 const i0 = Math.max(0, i - 1) * 3, i3 = Math.min(n - 1, i + 2) * 3;
                 for (let c = 0; c < 3; c++) {
@@ -1400,7 +1404,18 @@ function integrateStrand(ctx, a, comb, opts, out) {
         const t = i / segs;
         const grav = opts.gravity(t);
         let tx = comb[0] * (1 - grav), ty = comb[1] * (1 - grav) - grav, tz = comb[2] * (1 - grav);
-        if (gather) { tx = gather[0] - x; ty = gather[1] - y; tz = gather[2] - z; }
+        if (gather) {
+            tx = gather[0] - x; ty = gather[1] - y; tz = gather[2] - z;
+            // At the gather point the ends wrap round the knot (bun mass)
+            // instead of overshooting it as spikes.
+            const gd = len3(tx, ty, tz);
+            if (gd < 0.016) {
+                const wr = 1 - gd / 0.016;
+                tx = tx * (1 - wr) - (y - gather[1]) * 60 * wr;
+                ty = ty * (1 - wr) + (x - gather[0]) * 60 * wr;
+                tz = tz * (1 - wr) - 0.4 * wr;
+            }
+        }
         else if (opts.inward && y < opts.earY + 0.03) {
             // Hanging hair falls close along the head and neck instead of
             // tenting out from the widest part of the skull.
@@ -1837,30 +1852,20 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
         const gx = gatherM[0], gy = gatherM[1], gz = gatherM[2] - 0.004;
         const n = [0, 0, -1];
         const greyP = greyAt(persona, [0, 9, -8]);
-        // Bun: a knot of a few twisted locks (each a coil of strands with its
-        // own phase and radius) plus loose ends, not a smooth spiral disc.
-        const bunLocks = [];
-        for (let k = 0; k < 7; k++) bunLocks.push({ ang: rng() * Math.PI * 2, rad: 0.006 + 0.018 * Math.sqrt(rng()), turns: 0.9 + rng() * 0.9, tw: rng() * 6.28 });
         for (let i = 0; i < extra; i++) {
             const ang = rng() * Math.PI * 2;
             let count;
             if (style === 'updo') {
-                const lk = bunLocks[Math.floor(rng() * bunLocks.length)];
-                const a0 = lk.ang + (rng() - 0.5) * 0.7;
-                const rad = lk.rad + (rng() - 0.5) * 0.005;
-                const turns = lk.turns + (rng() - 0.5) * 0.2;
-                const ropeR = 0.0025 * Math.sqrt(rng()), ropeP = rng() * 6.28;
-                const loose = rng() < 0.025 ? 0.004 + 0.007 * rng() : 0;
-                const segs = 16;
+                const rad = Math.sqrt(rng()) * 0.02;
+                const turns = 1.1 + rng() * 0.9;
+                const segs = 14;
                 for (let s = 0; s <= segs; s++) {
                     const t = s / segs;
-                    const a2 = a0 + t * turns * Math.PI * 2;
-                    const tw = ropeP + lk.tw + t * 9.0;
-                    const r2 = rad * (1 - 0.3 * t) + 0.006 + ropeR * Math.cos(tw) + loose * t * t;
+                    const a2 = ang + t * turns * Math.PI * 2;
+                    const r2 = rad * (1 - 0.35 * t) + 0.005;
                     _pts[s * 3] = gx + Math.cos(a2) * r2;
-                    _pts[s * 3 + 1] = gy + Math.sin(a2) * r2 * 0.85;
-                    _pts[s * 3 + 2] = gz - 0.014 + Math.sin(a2 * 0.5) * 0.008 - t * 0.008 - (0.024 - rad) * 0.4
-                        + ropeR * Math.sin(tw) - loose * t * t * 0.6;
+                    _pts[s * 3 + 1] = gy + Math.sin(a2) * r2 * 0.8;
+                    _pts[s * 3 + 2] = gz - 0.012 + Math.sin(a2 * 0.5) * 0.008 - t * 0.008 - (0.02 - rad) * 0.4;
                 }
                 count = segs + 1;
             } else {
@@ -1917,7 +1922,10 @@ function buildHairCap(ctx, persona, morph) {
         // (Starts later than the strands: the fine hairline hairs in front of
         // the mass lie on skin, not on a painted undercoat.)
         const front = smoothstep(1.5, 5.5, genericCm[v * 3 + 2]);
-        cover[v] = Math.pow(smoothstep(0.1 + 0.08 * front, 0.97, d), style === 'buzz' ? 2.0 : 1.5) * capScale;
+        // (Short crops: denser undercoat on the sides, a soft fade, not skin.)
+        const shortCrop = !LONG_STYLES.has(style) && !GATHER_STYLES.has(style);
+        const expo = style === 'buzz' ? 2.0 : shortCrop ? 1.0 + 0.5 * front : 1.5;
+        cover[v] = Math.pow(smoothstep(0.1 + 0.08 * front, 0.97, d), expo) * capScale;
     }
     const used = new Int32Array(skinEnd).fill(-1);
     const idx = [];

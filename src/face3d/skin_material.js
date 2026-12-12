@@ -495,8 +495,9 @@ roughnessFactor = mix( roughnessFactor, 0.28, max( mouthSocket, eyeSocket ) );
 // Pores: cavities rougher; mip-filtered micro relief adds roughness.
 roughnessFactor += skinCavity * 0.08 * skinMicroFade + uMicroStrength * ( 0.03 + 0.1 * ( 1.0 - skinMicroFade ) );
 roughnessFactor += uAge * 0.04;
-// Young skin: smoother surface and more sebum, a little more sheen.
-roughnessFactor -= 0.12 * uPhotoYouth;
+// Young skin: smoother surface and more sebum, a little more sheen, mostly
+// in the T-zone (a uniform drop made young cheeks read as plastic).
+roughnessFactor -= uPhotoYouth * ( 0.03 + 0.1 * skinOil );
 // Patchy oil / dryness breaks the highlight up at medium distance.
 roughnessFactor *= 1.0 + toneCm * 0.5 - tone * 0.25;
 // Photo detail breaks the sheen up: darker structure (pores, lines,
