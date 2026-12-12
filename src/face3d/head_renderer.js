@@ -690,6 +690,7 @@ export class HeadRenderer {
         // Skin / eye / mouth parameters, then the groom's shared state.
         const s = this.skinUniforms;
         applySkinPersona(s, persona);
+        if (s.uNeckRimY) s.uNeckRimY.value = built.wardrobe && built.wardrobe.torso && built.wardrobe.torso.neck.bottomFront !== undefined ? built.wardrobe.torso.neck.bottomFront : -0.2;
         if (built.sharedState) this._restoreSharedState(built.sharedState);
 
         const e = this.eyeUniforms;
@@ -903,6 +904,7 @@ export class HeadRenderer {
     _wake() {
         if (this.disposed || this._raf || !this._visible || !this._inView || this.paused) return;
         this._lastTime = performance.now();
+        this._gapValid = false;
         this._raf = requestAnimationFrame(this._loop);
     }
 
@@ -916,12 +918,20 @@ export class HeadRenderer {
         let dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
         const budget = MAX_PIXELS / Math.max(1, this.width * this.height);
         dpr = Math.max(1, Math.min(dpr, Math.sqrt(budget))) * this._scale;
+        const canvas = this.renderer.domElement;
+        const before = canvas.width + 'x' + canvas.height;
         this.renderer.setPixelRatio(dpr);
         this.renderer.setSize(this.width, this.height, false);
         const w = Math.max(1, Math.round(this.width * dpr));
         const h = Math.max(1, Math.round(this.height * dpr));
         this.post.setSize(w, h);
         if (this.persona) this._frameCamera();
+        // Resizing the canvas clears its drawing buffer; ResizeObserver runs
+        // before paint, so redraw now instead of presenting a black frame
+        // (or a black canvas while the loop is paused or off-screen).
+        if (this.ready && this.persona && !this._contextLost && !this.disposed && before !== canvas.width + 'x' + canvas.height) {
+            this.renderFrame(0);
+        }
     }
 
     _adaptQuality(ms) {
@@ -932,7 +942,7 @@ export class HeadRenderer {
         if (s.avgMs > 21 && this._scale > MIN_SCALE) {
             this._scale = Math.max(MIN_SCALE, this._scale * 0.85);
             this._resize();
-        } else if (s.avgMs < 11 && this._scale < 1) {
+        } else if (s.avgMs < 18 && this._scale < 1) {   // keeping up with a 60 Hz display
             this._scale = Math.min(1, this._scale * 1.1);
             this._resize();
         }
@@ -942,16 +952,23 @@ export class HeadRenderer {
         this._raf = 0;
         if (this.disposed) return;
         if (!this._visible || !this._inView || this._contextLost || this.paused) return;   // resumed by _wake()
-        const dt = Math.min(0.1, Math.max(0, (now - this._lastTime) / 1000));
+        const gap = now - this._lastTime;
+        const dt = Math.min(0.1, Math.max(0, gap / 1000));
         this._lastTime = now;
         // Speaker builds run in slices before the frame; a swap renders itself.
+        const building = !!(this._job || this._prepJob);
         if (this._pumpJobs()) {
+            this._gapValid = false;
             this._raf = requestAnimationFrame(this._loop);
             return;
         }
         const t0 = performance.now();
         this.renderFrame(dt);
-        this._adaptQuality(performance.now() - t0 + (dt > 0 ? 0 : 0));
+        // GPU-bound frames barely show up in JS time, so the frame interval
+        // counts too (except after a build slice or a wake, which inflate it).
+        const cpuMs = performance.now() - t0;
+        this._adaptQuality(this._gapValid ? Math.max(cpuMs, Math.min(100, gap)) : cpuMs);
+        this._gapValid = !building;
         this.stats.fps = dt > 0 ? this.stats.fps * 0.9 + (1 / dt) * 0.1 : this.stats.fps;
         this._raf = requestAnimationFrame(this._loop);
     }

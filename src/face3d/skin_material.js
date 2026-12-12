@@ -123,7 +123,10 @@ export function createSkinUniforms(textures) {
         uSssWidth: { value: 1.0 },
         uTranslucency: { value: 1.0 },
         uMouthOpen: { value: 0.0 },
-        uSkinDebug: { value: 0 }
+        uSkinDebug: { value: 0 },
+        // Lowest point of the neck's front (set per speaker): chest skin
+        // just below a high neck rim gets a soft contact shade.
+        uNeckRimY: { value: -0.2 }
     };
 }
 
@@ -170,6 +173,7 @@ uniform float uSssWidth;
 uniform float uTranslucency;
 uniform float uMouthOpen;
 uniform float uSkinDebug;
+uniform float uNeckRimY;
 vec3 skinDebugColor;
 varying float vPart;
 varying vec3 vRest;
@@ -586,6 +590,10 @@ skinThin = 0.0;
 #else
     skinAo = 1.0;
 #endif
+// Short necks end above the chest's usual start, where the chest faces the
+// key light and reads lighter than the shadowed neck rim: shade the first
+// two centimetres below the rim (normal-length necks are unaffected).
+skinAo *= 1.0 - 0.3 * smoothstep( -0.17, -0.16, uNeckRimY ) * smoothstep( uNeckRimY - 0.018, uNeckRimY, vRest.y );
 // Broad, low-contrast tone variation (no head-map blotches).
 float mott = 0.09 + ( texture2D( tSkinMicro, vUv * 1.3 + 0.41 ).a - 0.5 ) * 0.35;
 float mott2 = ( texture2D( tSkinMicro, vUv * 4.1 + 0.13 ).a - 0.5 ) * 0.5;
