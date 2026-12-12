@@ -118,10 +118,11 @@ const EYE_ALBEDO = /* glsl */`
     // the inner pigment is partly mixed into the outer for natural blends.
     vec3 innerC = mix(uIrisInner, uIrisOuter, 0.35);
     vec3 iris = mix(innerC, uIrisOuter, smoothstep(0.12, 0.42, t));
-    iris *= 0.55 + 0.75 * fib;
+    // Moderate fibre contrast: a crisp, high-contrast stroma reads as glass.
+    iris *= 0.66 + 0.52 * fib;
     iris = mix(iris, innerC * 1.15 + 0.01, collarette * 0.18);
     // Lighter radial streaks (trabeculae) in the ciliary zone.
-    iris += uIrisOuter * 0.25 * smoothstep(0.55, 0.85, fib) * smoothstep(0.35, 0.6, t);
+    iris += uIrisOuter * 0.16 * smoothstep(0.55, 0.85, fib) * smoothstep(0.35, 0.6, t);
     iris *= 1.0 - crypt * 0.5;
     iris *= 1.0 - 0.12 * furrow * smoothstep(0.55, 0.8, t);
     // Limbal ring: width and darkness vary per person (prominent in some

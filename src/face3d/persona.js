@@ -82,13 +82,19 @@ const IDENTITY_ANTISYMMETRIC = new Set([9, 20, 25, 28]);
 // Draws plausible adult faces: shrunken variance (tails produce caricatures),
 // a bounded overall distance from the mean face, and a sex-consistent shift
 // along the dimorphism direction.
-function constrainIdentity(raw, female, rng) {
+//
+// `character` (0..1) widens the local feature modes (4+: nose, lid, lip and
+// chin shape) and the natural asymmetry. Ageing supplies individuality to
+// older faces; without it young and female faces collapse towards the
+// averaged, over-symmetric mean face, which reads as a doll.
+function constrainIdentity(raw, female, rng, character = 0) {
     const id = raw.map((g, i) => {
-        const sigma = IDENTITY_ANTISYMMETRIC.has(i) ? 0.12 : (i < IDENTITY_SIGMA.length ? IDENTITY_SIGMA[i] : 0.82);
+        const sigma = IDENTITY_ANTISYMMETRIC.has(i) ? 0.12 + 0.1 * character
+            : (i < IDENTITY_SIGMA.length ? IDENTITY_SIGMA[i] : 0.82) * (i >= 4 ? 1 + 0.22 * character : 1);
         return Math.max(-2.0, Math.min(2.0, g * sigma));
     });
     let norm = Math.hypot(...id);
-    const maxNorm = 4.9;
+    const maxNorm = 4.9 + 0.5 * character;
     if (norm > maxNorm) {
         for (let i = 0; i < id.length; i++) id[i] *= maxNorm / norm;
     }
@@ -218,10 +224,13 @@ function deriveHairDetail(rng, { female, ageT, hairStyle, facialHair, finalGrey 
         unruly: female ? 0 : ageT * r(),                          // long wiry hairs with age
         tail: 0.6 + r() * 0.4
     };
+    // Lashes render as strands at least a pixel wide, so they read heavier
+    // than real ones: long lashes (and mascara) fan out into a painted
+    // doll-eye fringe. Kept short but dense, so they merge into a lash line.
     const lashes = {
-        length: female ? 1.08 + r() * 0.22 : 0.82 + r() * 0.2,
-        density: female ? 1.0 + r() * 0.2 : 0.75 + r() * 0.25,
-        mascara: female && r() < 0.65
+        length: female ? 0.8 + r() * 0.14 : 0.66 + r() * 0.14,
+        density: female ? 0.9 + r() * 0.15 : 0.72 + r() * 0.18,
+        mascara: female && r() < 0.25
     };
     const facialHairDetail = {
         trimLength: facialHair === 'full_beard' ? 1.0 + r() * 1.2 : facialHair === 'short_beard' ? 0.35 + r() * 0.4
@@ -271,7 +280,9 @@ export function derivePersona(info = {}) {
     }
     // Skin and face-shape constraints use their own stream (main sequence unchanged).
     const faceRng = mulberry32(seed ^ 0x2c1b3c6d);
-    const plausibleIdentity = constrainIdentity(identity, female, faceRng);
+    // Character weight: women at every age, men until ageing takes over.
+    const character = female ? 1 : Math.max(0, Math.min(1, (0.62 - ageT) / 0.3));
+    const plausibleIdentity = constrainIdentity(identity, female, faceRng, character);
 
     const skinHex = pickWeighted(rng, SKIN_TONES);
     const tone = deriveSkinTone(faceRng, female, ageT);
@@ -314,7 +325,11 @@ export function derivePersona(info = {}) {
 
     // Brows.
     const browThickness = female ? 0.45 + rng() * 0.35 : 0.6 + rng() * 0.4;
-    const browColor = mixRgb(hairColor.map(c => c * 0.85), greyColor.map(c => c * 0.8), finalGrey * 0.45);
+    // Brow hairs are finer than scalp hair and show skin between them, so at
+    // broadcast distance they read lighter and softer than the hair; dark,
+    // dense brows render as a painted bar (grey brows are left as they are).
+    const browLift = 1 + 0.4 * (1 - finalGrey) * character;
+    const browColor = mixRgb(hairColor.map(c => c * 0.85 * browLift + 0.004), greyColor.map(c => c * 0.8), finalGrey * 0.45);
 
     // Glasses (more common with age).
     const glasses = rng() < 0.18 + ageT * 0.32
@@ -367,7 +382,8 @@ export function derivePersona(info = {}) {
             jaw: rng() * 2 - 1,
             browRidge: female ? -0.6 - rng() * 0.3 : rng() * 0.7,
             nose: (rng() * 2 - 1) * 0.6,
-            neck: female ? 0.95 : 1.0 + rng() * 0.08
+            // Women: a fuller neck than before (0.95 read as a doll head on a stalk).
+            neck: female ? 1.04 : 1.0 + rng() * 0.08
         },
         skin: {
             base: skin,
@@ -396,7 +412,7 @@ export function derivePersona(info = {}) {
             recession: hairStyle === 'receding' ? 0.5 + rng() * 0.5 : (!female ? Math.max(0, ageT - 0.35) * rng() * 0.6 : 0),
             ...detail.hair
         },
-        brows: { thickness: browThickness, color: browColor, density: 0.7 + rng() * 0.3, arch: rng(), ...detail.brows },
+        brows: { thickness: browThickness, color: browColor, density: (0.7 + rng() * 0.3) * (1 - 0.2 * character), arch: rng(), ...detail.brows },
         facialHair: { style: facialHair, density: 0.55 + rng() * 0.45, length: 0.4 + rng() * 0.6, ...detail.facialHair },
         lashes: detail.lashes,
         eyes: {

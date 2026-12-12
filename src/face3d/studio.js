@@ -37,7 +37,7 @@ export function createStudioEnvironment(renderer) {
     room.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
     envScene.add(new THREE.Mesh(room, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide })));
     const target = new THREE.Vector3(0, 0, 0);
-    // Key: large octabox camera-left, ~40 deg round and ~30 deg above eye line.
+    // Key: large octabox camera-left, ~40 deg round and ~38 deg above eye line.
     softbox(envScene, KEY_COLOR, 7.5, 3.4, 3.8, KEY_DIR.clone().multiplyScalar(6.5), target);
     // Fill: broad, dim, cooler, camera-right and lower.
     softbox(envScene, FILL_COLOR, 0.8, 4.5, 3.2, FILL_DIR.clone().multiplyScalar(6.5), target);
@@ -62,14 +62,16 @@ export function createStudioEnvironment(renderer) {
 // Broadcast portrait setup (directions towards the lights, subject space).
 const KEY_COLOR = 0xfff1e4;     // ~5000 K, slightly warmer than the white balance
 const FILL_COLOR = 0xe4ecff;    // ~7000 K
-const KEY_DIR = new THREE.Vector3(-0.53, 0.5, 0.68).normalize();
+// Key ~38 deg above the eye line: enough top light to model brow, cheek and
+// chin planes, which carry the shape of smooth (young) faces.
+const KEY_DIR = new THREE.Vector3(-0.53, 0.62, 0.68).normalize();
 const FILL_DIR = new THREE.Vector3(0.78, 0.08, 0.62).normalize();
 
 export function createStudioLights(scene) {
     const group = new THREE.Group();
     group.name = 'studio-lights';
 
-    const key = new THREE.DirectionalLight(KEY_COLOR, 3.05);
+    const key = new THREE.DirectionalLight(KEY_COLOR, 3.45);
     key.position.copy(KEY_DIR).multiplyScalar(2.3).add(new THREE.Vector3(0, 0, 0.02));
     key.target.position.set(0, 0, 0.02);
     key.castShadow = true;
@@ -87,7 +89,7 @@ export function createStudioLights(scene) {
     key.shadow.blurSamples = 16;
     group.add(key, key.target);
 
-    const fill = new THREE.DirectionalLight(FILL_COLOR, 0.18);
+    const fill = new THREE.DirectionalLight(FILL_COLOR, 0.14);
     fill.position.copy(FILL_DIR).multiplyScalar(2.0);
     group.add(fill);
 

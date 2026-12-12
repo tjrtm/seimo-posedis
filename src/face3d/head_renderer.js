@@ -23,6 +23,9 @@ import { createStudioEnvironment, createStudioLights, createBackdrop, fitBackdro
 import { BroadcastPost } from './post.js';
 import { IdleFaceDriver } from './idle_driver.js';
 
+// Resting mouth-corner tone added to every frame (see _applyFrame).
+const RESTING_SMILE = 0.06;
+
 const ASSET_BASE = (import.meta.env?.BASE_URL || '/') + 'legacy/face_assets/';
 const MAX_DPR = 2;
 const MAX_PIXELS = 2.6e6;
@@ -140,7 +143,7 @@ export class HeadRenderer {
         this.camera = new THREE.PerspectiveCamera(16, 16 / 9, 0.3, 12);
         this.envTarget = createStudioEnvironment(this.renderer);
         scene.environment = this.envTarget.texture;
-        scene.environmentIntensity = 0.5;
+        scene.environmentIntensity = 0.36;   // key/fill ratio carries the facial planes
         this.lights = createStudioLights(scene);
         this.backdrop = createBackdrop(this.textures.backdrop);
         scene.add(this.backdrop);
@@ -1043,12 +1046,17 @@ export class HeadRenderer {
         // Slight resting upper-lid droop: the source rig's neutral eyes are wide open.
         // Fades as the gaze drops: eyeLookDown already lowers the lids.
         const lookDown = Math.max(+bs.eyeLookDownLeft || 0, +bs.eyeLookDownRight || 0);
-        const lidRest = 0.17 * (1 - Math.min(1, lookDown * 1.5));
+        // Younger faces have firmer lids: less droop (older faces keep 0.17).
+        const ageT = this.persona ? this.persona.ageT : 0.6;
+        const lidRest = (0.11 + 0.07 * Math.min(1, ageT)) * (1 - Math.min(1, lookDown * 1.5));
         // Lids move together (only a trace of per-side difference survives),
         // so expression noise never leaves one eye half-closed.
         const blinkAvg = ((+bs.eyeBlinkLeft || 0) + (+bs.eyeBlinkRight || 0)) * 0.5;
         for (const entry of this.morphMap) {
             let w = +bs[entry.name] || 0;
+            // Resting muscle tone: the source neutral has slightly downturned
+            // mouth corners, which reads as a sulking mannequin at rest.
+            if (entry.name === 'mouthSmileLeft' || entry.name === 'mouthSmileRight') w += RESTING_SMILE;
             if (entry.name === 'jawOpen' || entry.name === 'mouthClose') w *= jawScale;
             else if (entry.name === 'eyeBlinkLeft' || entry.name === 'eyeBlinkRight') {
                 w = blinkAvg + (w - blinkAvg) * 0.2;

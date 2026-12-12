@@ -487,6 +487,8 @@ roughnessFactor = mix( roughnessFactor, 0.28, max( mouthSocket, eyeSocket ) );
 // Pores: cavities rougher; mip-filtered micro relief adds roughness.
 roughnessFactor += skinCavity * 0.08 * skinMicroFade + uMicroStrength * ( 0.03 + 0.1 * ( 1.0 - skinMicroFade ) );
 roughnessFactor += uAge * 0.04;
+// Young skin: smoother surface and more sebum, a little more sheen.
+roughnessFactor -= 0.12 * uPhotoYouth;
 // Patchy oil / dryness breaks the highlight up at medium distance.
 roughnessFactor *= 1.0 + toneCm * 0.5 - tone * 0.25;
 // Photo detail breaks the sheen up: darker structure (pores, lines,
@@ -781,10 +783,17 @@ export function applySkinPersona(s, persona) {
     s.uMelanin.value = sk.melanin;
     s.uHemoglobin.value = sk.hemoglobin;
     s.uCarotene.value = sk.carotene;
-    s.uRedness.value = sk.redness;
-    s.uMottle.value = sk.mottle;
+    // Young skin (and women's, whose texture is kept fine) needs more
+    // capillary flush and blotchiness (nose, cheeks, chin): without it a
+    // smooth face reads as an evenly tinted shell. Older men keep their tuned
+    // values (their texture carries the variation).
+    const youth = Math.min(1, Math.max(0, 1 - persona.ageT * 1.4));
+    const flushW = Math.max(youth, persona.female ? 0.7 : 0);
+    s.uRedness.value = sk.redness * (1 + 0.4 * flushW);
+    s.uMottle.value = sk.mottle * (1 + 0.35 * flushW);
     // Women: lighter under-eye (concealer / thicker tissue), less hollow look.
-    s.uPeri.value = sk.peri * (persona.female ? 0.6 : 1);
+    // (kept above zero: the faint under-eye shadow is part of the eye's shape).
+    s.uPeri.value = sk.peri * (persona.female ? 0.75 : 1);
     s.uMakeup.value = sk.makeup;
     s.uSpotAmount.value = sk.spots;
     s.uSpotOffset.value.set(sk.spotOffset[0], sk.spotOffset[1]);
@@ -792,15 +801,21 @@ export function applySkinPersona(s, persona) {
     // Natural vermilion contrast: men only slightly redder than skin, women
     // varied per persona (deterministic from the spot offset hash).
     const lipVar = sk.spotOffset ? sk.spotOffset[1] : 0.5;
-    s.uLipStrength.value = persona.female ? 0.25 + lipVar * 0.45 : lipVar * 0.12;
+    // Kept low: saturated, evenly coloured lips read as painted on.
+    s.uLipStrength.value = persona.female ? 0.12 + lipVar * 0.3 : lipVar * 0.06;
     // Women: finer skin texture and lines at the same age (thicker
     // subcutaneous fat, skincare); men keep the full age term.
     s.uAge.value = Math.min(1, 0.1 + persona.ageT * (persona.female ? 0.6 : 0.95));
-    s.uMicroStrength.value = 0.34 + persona.ageT * 0.16 + (persona.female ? -0.06 : 0.04);
+    s.uMicroStrength.value = 0.34 + persona.ageT * 0.16 + (persona.female ? -0.06 : 0.04) + 0.06 * youth;
     // Older faces keep the full photo gain; young ones get less, and their
     // mid band (blotches, lines) and darkening side are suppressed in the
     // shader via uPhotoYouth (women count as slightly younger).
     s.uPhotoAmt.value = 0.9 + 0.25 * persona.ageT;
-    s.uPhotoYouth.value = Math.min(1, Math.max(0, 1 - persona.ageT * 1.4 + (persona.female ? 0.2 : 0)));
+    // Capped below 1: fully suppressed photo detail left young skin as an
+    // airbrushed, featureless surface; part of the mid band stays.
+    s.uPhotoYouth.value = 0.7 * Math.min(1, Math.max(0, 1 - persona.ageT * 1.4 + (persona.female ? 0.2 : 0)));
+    // Thin-tissue glow (ears, nostrils) kept moderate: at full strength the
+    // back-lit ears read as orange rubber.
+    s.uTranslucency.value = 0.55;
     applyPhotoSkin(s, persona);
 }

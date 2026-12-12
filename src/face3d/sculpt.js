@@ -110,6 +110,37 @@ function ageDisplacement(x, y, z, age) {
     return [normal, down];
 }
 
+/**
+ * Soft-tissue landmarks every adult face has, independent of ageing: a
+ * shallow nasolabial transition below the nose wing, philtral columns, the
+ * mentolabial sulcus above a rounded chin pad and a faint lid-cheek junction.
+ * Without them a young face (no age folds yet) is a smooth CG shell. Normal
+ * displacement in metres at full weight.
+ */
+function youthStructure(x, y, z) {
+    if (z < 0.07) return 0;
+    const ax = Math.abs(x);
+    const front = smoothstep(0.075, 0.095, z);
+    let n = 0;
+    // Nasolabial transition: strongest beside the nose wing, fading towards
+    // the mouth corner (a young fold is a change of plane, not a crease).
+    const [dn] = foldDistance(ax, y, NASOLABIAL);
+    const [dnm] = foldDistance(ax, y, NASOLABIAL_MASS);
+    const upper = smoothstep(-0.042, -0.012, y);
+    n -= 0.0012 * Math.exp(-(dn * dn) / (2 * 0.0034 * 0.0034)) * front * upper;
+    n += 0.0011 * Math.exp(-(dnm * dnm) / (2 * 0.0052 * 0.0052)) * front * upper;
+    // Philtral columns either side of the philtrum groove.
+    const phil = smoothstep(-0.0235, -0.0205, y) * smoothstep(-0.0085, -0.0115, y) * smoothstep(0.108, 0.112, z);
+    n += 0.00084 * Math.exp(-((ax - 0.0047) ** 2) / (2 * 0.0013 * 0.0013)) * phil;
+    n -= 0.0004 * Math.exp(-(ax * ax) / (2 * 0.0018 * 0.0018)) * phil;
+    // Mentolabial sulcus and the chin pad below it.
+    const chinZ = smoothstep(0.094, 0.103, z);
+    n -= 0.00154 * Math.exp(-(ax * ax) / (2 * 0.012 * 0.012) - ((y + 0.0505) ** 2) / (2 * 0.0035 * 0.0035)) * chinZ;
+    // Lid-cheek junction (a faint shadow line, not a tear trough).
+    n -= 0.00077 * gauss3(ax, y, z, 0.027, 0.0165, 0.094, 0.0045);
+    return n;
+}
+
 export function sculptIdentity(positions, normals, ranges, persona) {
     const b = persona.build;
     const female = persona.female;
@@ -144,11 +175,30 @@ export function sculptIdentity(positions, normals, ranges, persona) {
                 const [an, ad] = ageDisplacement(x, y, z, ageAmt * (female ? 0.45 : 1));
                 x += nx * an; y += ny * an - ad; z += nz * an;
                 if (female) {
-                    // Soft malar fat pad and a little lip volume.
+                    // Soft malar fat pad (no added lip volume: the base
+                    // mesh lips are already full, and more reads as a pout).
                     const malar = gauss3(Math.abs(x), y, z, 0.038, 0.0, 0.088, 0.013);
-                    const lipFull = gauss3(x, y, z, 0, -0.0335, 0.113, 0.0075);
-                    const soft = 0.0011 * malar + 0.0007 * lipFull;
+                    const soft = 0.0011 * malar;
                     x += nx * soft; y += ny * soft; z += nz * soft;
+                }
+                // Baseline soft-tissue structure, taken over by the age folds.
+                const youth = Math.max(0, 1 - ageAmt * (female ? 0.45 : 1) * 1.6);
+                if (youth > 0) {
+                    const yn = youthStructure(x, y, z) * youth;
+                    x += nx * yn; y += ny * yn; z += nz * yn;
+                }
+                // Lower-face balance: the mean head's lower lip sits ~6 mm in
+                // front of a weak chin, a pout that reads as a doll's mouth
+                // on smooth young faces. Bring the chin pad forward and the
+                // lower lip back a little (older men keep their sculpt).
+                const balance = female ? 1 : youth;
+                if (balance > 0) {
+                    const ax = Math.abs(x);
+                    const chinPad = Math.exp(-(ax * ax) / (2 * 0.012 * 0.012) - ((y + 0.0645) ** 2) / (2 * 0.0085 * 0.0085)) * smoothstep(0.088, 0.1, z);
+                    const lowerLip = gauss3(x, y, z, 0, -0.0405, 0.116, 0.0065);
+                    const upperLip = gauss3(x, y, z, 0, -0.0275, 0.117, 0.006);
+                    const bz = (0.0032 * chinPad - 0.0022 * lowerLip - 0.0006 * upperLip) * balance;
+                    z += bz;
                 }
             }
             // Bone definition: leaner faces show the zygomatic arch, a hollow
