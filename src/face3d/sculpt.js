@@ -469,7 +469,8 @@ function sealPass(P, ranges, anatomy, ctx) {
         const x = P[o], y = P[o + 1], z = P[o + 2];
         if (z < zMin || Math.abs(y - yMid) > 0.012) continue;
         const g = x < 0 ? gaps[0] + (gaps[1] - gaps[0]) * smoothstep(-0.01, 0, x) : gaps[1] + (gaps[2] - gaps[1]) * smoothstep(0, 0.01, x);
-        const close = Math.max(0, g - 0.0001) * (1 - smoothstep(0.012, cornerX, Math.abs(x))) * smoothstep(zMin, zMin + 0.01, z);
+        // Lips meet (slightly pressed) out to near the corners.
+        const close = Math.max(0, g + 0.0002) * (1 - smoothstep(0.6 * cornerX, 0.95 * cornerX, Math.abs(x))) * smoothstep(zMin, zMin + 0.01, z);
         if (close <= 0) continue;
         const half = close * 0.5;
         if (y >= yMid) P[o + 1] -= half * (1 - smoothstep(0.0005, 0.009, y - yMid));
