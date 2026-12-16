@@ -934,16 +934,18 @@ function makeAnchor() {
  */
 export const HAIR_TIERS = ['high', 'medium', 'low'];
 const LOD_FRACTIONS = {
-    scalp: { high: 1, medium: 0.58, low: 0.33 },
-    facial: { high: 1, medium: 0.62, low: 0.4 }
+    // (shadow: the strand prefix drawn into the shadow map, at every tier.)
+    scalp: { high: 1, medium: 0.58, low: 0.33, shadow: 0.2 },
+    facial: { high: 1, medium: 0.62, low: 0.4, shadow: 0.25 }
 };
 const LOD_COMPENSATION = {
     high: { width: 1, cov: 1, opacity: 1, cap: 1 },
     medium: { width: 1.28, cov: 0.75, opacity: 1.05, cap: 1.04 },
-    low: { width: 1.7, cov: 0.55, opacity: 1.1, cap: 1.1 }
+    low: { width: 1.7, cov: 0.55, opacity: 1.1, cap: 1.1 },
+    shadow: { width: 2.2 }
 };
 // Strand subset that casts the key light's (wide, soft) shadow.
-const SHADOW_TIER = 'low';
+const SHADOW_TIER = 'shadow';
 
 // ============================================================ strand buffer
 
@@ -1902,10 +1904,10 @@ function* scalpHairStages(ctx, persona, quality, torso, faceGuard, sliceMs) {
         const fringeRoot = isFringeRoot(a.g);
         if (fringeRoot) {
             opts.length *= 0.74 + 0.36 * rng();
-            // Fine hairs, about half of them blended (soft wisps over the
+            // Fine hairs, about a third of them blended (soft wisps over the
             // forehead instead of opaque cords).
-            w *= 0.8;
-            if (rng() < 0.5) opacity = Math.min(opacity, 0.88 + 0.08 * rng());
+            w *= 0.88;
+            if (rng() < 0.3) opacity = Math.min(opacity, 0.88 + 0.08 * rng());
         }
         // Hairline vellus hairs grow at their own angles (no parallel
         // combed stripes along the hairline).
@@ -3056,8 +3058,8 @@ export class HairSystem {
             if (this.userData.morph && self.morph) self.morph.update(influences, renderer.info.render.frame);
         };
         // Shadow pass: the key light's shadow is filtered over several mm, so
-        // a sparse, wider-ribboned subset of the strands (the 'low' prefix)
-        // casts the same soft shadow at a third of the triangles.
+        // a sparse, wider-ribboned subset of the strands (the 'shadow' prefix)
+        // casts the same soft shadow at a fifth of the triangles.
         const onBeforeShadow = function () {
             const lodCounts = this.geometry.userData.lodCounts;
             const g = this.geometry;

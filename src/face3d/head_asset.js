@@ -4,6 +4,15 @@
 // PCA identity modes, so every speaker gets a synthetic, non-photographic face.
 import * as THREE from 'three';
 
+// Share of the mandible's rigid jaw-open motion the tongue follows (the rest
+// keeps the source shape's own tongue motion).
+const TONGUE_JAW_FOLLOW = 0.7;
+
+function smoothstep(a, b, x) {
+    const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+    return t * t * (3 - 2 * t);
+}
+
 export const ARKIT_NAMES = [
     'eyeBlinkLeft', 'eyeLookDownLeft', 'eyeLookInLeft', 'eyeLookOutLeft', 'eyeLookUpLeft', 'eyeSquintLeft', 'eyeWideLeft',
     'eyeBlinkRight', 'eyeLookDownRight', 'eyeLookInRight', 'eyeLookOutRight', 'eyeLookUpRight', 'eyeSquintRight', 'eyeWideRight',
@@ -81,6 +90,13 @@ export class HeadAsset {
             if (this.renderOfSource[this.source[i]] < 0) this.renderOfSource[this.source[i]] = i;
         }
 
+        // Part id per source vertex (skin, mouth socket, gums, tongue, ...).
+        this.sourcePart = new Uint8Array(this.sourceCount);
+        for (let s = 0; s < this.sourceCount; s++) {
+            const r = this.renderOfSource[s];
+            if (r >= 0) this.sourcePart[s] = this.part[r];
+        }
+
         this.identityModes = meta.identity.map(mode => ({
             data: new Int16Array(buffer, mode.offset, this.sourceCount * 3),
             scale: mode.scale
@@ -88,7 +104,92 @@ export class HeadAsset {
         this.expressionNames = meta.expressions.map(e => e.name);
         this._expressionIndex = new Map(this.expressionNames.map((name, i) => [name, i]));
         this.landmarks = meta.landmarks;
+        this._fitMouthInterior();
         this._refine();
+    }
+
+    /**
+     * Mouth interior placement. The source tongue rests high (its dorsum
+     * above the lip line, as it lies against the palate), and the jaw-open
+     * shape moves it only about 40% as far as the lower teeth, so an open
+     * mouth showed a wall of tongue filling the opening with no oral cavity
+     * behind it. The tongue's dorsum is lowered at rest (the underside
+     * stays), and its jaw-open motion follows the rigid motion of the
+     * mandible (fitted to the lower teeth) for the most part, so it rests low
+     * behind the lower incisors with the dark cavity above it.
+     */
+    _fitMouthInterior() {
+        const P = this.sourcePositions;
+        const part = this.sourcePart;
+        const tongue = this.parts.tongue;
+        const [g0, g1] = this.meta.ranges.gums_tongue;
+        this._tongueVerts = [];
+        for (let s = g0; s < g1; s++) {
+            if (part[s] !== tongue) continue;
+            this._tongueVerts.push(s);
+            const y = P[s * 3 + 1], z = P[s * 3 + 2];
+            // Top of the dorsum drops most; the tip (front) and underside less.
+            const drop = 0.005 * smoothstep(-0.05, -0.031, y) * (1 - 0.5 * smoothstep(0.084, 0.097, z));
+            P[s * 3 + 1] = y - drop;
+        }
+        // Rigid mandible motion of the jaw-open shape (2D, sagittal plane).
+        const ji = this.expressionIndex('jawOpen');
+        this._jawFit = null;
+        if (ji < 0) return;
+        const d = this._rawExpressionDelta(ji);
+        const [t0, t1] = this.meta.ranges.teeth;
+        let n = 0, ay = 0, az = 0, by = 0, bz = 0;
+        const pts = [];
+        for (let s = t0; s < t1; s++) {
+            if (Math.hypot(d[s * 3 + 1], d[s * 3 + 2]) < 0.008) continue;   // lower teeth only
+            const py = P[s * 3 + 1], pz = P[s * 3 + 2];
+            const qy = py + d[s * 3 + 1], qz = pz + d[s * 3 + 2];
+            pts.push(py, pz, qy, qz);
+            ay += py; az += pz; by += qy; bz += qz; n++;
+        }
+        if (n < 10) return;
+        ay /= n; az /= n; by /= n; bz /= n;
+        let sxx = 0, sxy = 0;
+        for (let k = 0; k < pts.length; k += 4) {
+            const py = pts[k] - ay, pz = pts[k + 1] - az, qy = pts[k + 2] - by, qz = pts[k + 3] - bz;
+            sxx += py * qy + pz * qz;
+            sxy += py * qz - pz * qy;
+        }
+        const angle = Math.atan2(sxy, sxx);
+        this._jawFit = { angle, ay, az, by, bz };
+    }
+
+    // Jaw-open deltas of the tongue: mostly the fitted mandible motion.
+    _patchExpressionDelta(index, d) {
+        if (!this._jawFit || index !== this.expressionIndex('jawOpen')) return d;
+        const { angle, ay, az, by, bz } = this._jawFit;
+        const c = Math.cos(angle), s = Math.sin(angle);
+        const P = this.sourcePositions;
+        for (const v of this._tongueVerts) {
+            const py = P[v * 3 + 1] - ay, pz = P[v * 3 + 2] - az;
+            // Rotation of (y, z): z' = c z + s y ... sign follows the fit above.
+            const qy = by + c * py - s * pz;
+            const qz = bz + s * py + c * pz;
+            const ry = qy - P[v * 3 + 1], rz = qz - P[v * 3 + 2];
+            const k = TONGUE_JAW_FOLLOW;
+            d[v * 3 + 1] += (ry - d[v * 3 + 1]) * k;
+            d[v * 3 + 2] += (rz - d[v * 3 + 2]) * k;
+        }
+        return d;
+    }
+
+    _rawExpressionDelta(index) {
+        const e = this.meta.expressions[index];
+        const verts = new Uint32Array(this.buffer, e.vertices, e.count);
+        const deltas = new Int16Array(this.buffer, e.deltas, e.count * 3);
+        const out = new Float32Array(this.sourceCount * 3);
+        for (let k = 0; k < e.count; k++) {
+            const s = verts[k] * 3;
+            out[s] = deltas[k * 3] * e.scale;
+            out[s + 1] = deltas[k * 3 + 1] * e.scale;
+            out[s + 2] = deltas[k * 3 + 2] * e.scale;
+        }
+        return out;
     }
 
     /**
@@ -288,17 +389,7 @@ export class HeadAsset {
 
     /** Dense per-source-vertex expression deltas (metres) for one shape. */
     sourceExpressionDelta(index) {
-        const e = this.meta.expressions[index];
-        const verts = new Uint32Array(this.buffer, e.vertices, e.count);
-        const deltas = new Int16Array(this.buffer, e.deltas, e.count * 3);
-        const out = new Float32Array(this.sourceCount * 3);
-        for (let k = 0; k < e.count; k++) {
-            const s = verts[k] * 3;
-            out[s] = deltas[k * 3] * e.scale;
-            out[s + 1] = deltas[k * 3 + 1] * e.scale;
-            out[s + 2] = deltas[k * 3 + 2] * e.scale;
-        }
-        return out;
+        return this._patchExpressionDelta(index, this._rawExpressionDelta(index));
     }
 
     /** Builds the shared head geometry with expression morph targets. */
@@ -331,7 +422,7 @@ export class HeadAsset {
         const S1 = this.refinedSourceCount;
         const dPos = new Float32Array(S0 * 3);
         const dNrm = new Float32Array(S0 * 3);
-        for (const e of this.meta.expressions) {
+        this.meta.expressions.forEach((e, ei) => {
             const verts = new Uint32Array(this.buffer, e.vertices, e.count);
             const deltas = new Int16Array(this.buffer, e.deltas, e.count * 3);
             const ndeltas = new Int8Array(this.buffer, e.normals, e.count * 3);
@@ -348,6 +439,7 @@ export class HeadAsset {
                 dNrm[v + 1] = ndeltas[k * 3 + 1] * (2 / 127);
                 dNrm[v + 2] = ndeltas[k * 3 + 2] * (2 / 127);
             }
+            this._patchExpressionDelta(ei, dPos);
             // Same linear stencil as the positions (normal deltas: approximate).
             const rp = this.refineSource(dPos);
             const rn = this.refineSource(dNrm);
@@ -363,7 +455,7 @@ export class HeadAsset {
             pa.name = e.name;
             morphPos.push(pa);
             morphNrm.push(new THREE.BufferAttribute(q, 3));
-        }
+        });
         geometry.morphAttributes.position = morphPos;
         geometry.morphAttributes.normal = morphNrm;
         geometry.morphTargetsRelative = true;

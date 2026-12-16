@@ -21,12 +21,14 @@ import { HairSystem, HAIR_TIERS } from './hair.js';
 import { buildWardrobeSteps, buildGlasses, buildEarrings, measureNeck } from './wardrobe.js';
 import { createStudioEnvironment, createStudioLights, createBackdrop, fitBackdrop } from './studio.js';
 import { BroadcastPost } from './post.js';
-import { IdleFaceDriver } from './idle_driver.js';
+import { IdleFaceDriver, IdleStyle } from './idle_driver.js';
 
 // Resting mouth-corner tone added to every frame (see _applyFrame).
-const RESTING_SMILE = 0.06;
+const RESTING_SMILE = 0.03;   // sculpt.js also levels the corners
 // Look-down lid follow (see _applyFrame): weight w -> w * (GAIN - EASE * w).
 const LID_FOLLOW_GAIN = 0.9;
+// Neck band for the head-turn weight (see _buildScene).
+const NECK_RANGE = [-0.112, -0.064];
 const LID_FOLLOW_EASE = 0.35;
 
 const ASSET_BASE = (import.meta.env?.BASE_URL || '/') + 'legacy/face_assets/';
@@ -152,6 +154,13 @@ export class HeadRenderer {
         scene.add(this.backdrop);
 
         this.deformUniforms = createDeformUniforms();
+        // Head-turn weight band (rest y). The jaw and chin reach y ~ -0.075,
+        // so a band ending at the lobes (-0.035) left the chin turning only
+        // half as far as the skull and the neck twisting like rubber at 3/4.
+        // Rotation now completes just under the jaw; the twist is spread
+        // over the neck down to the collar line, whose base stays on the
+        // torso.
+        this.deformUniforms.uNeckRange.value.set(NECK_RANGE[0], NECK_RANGE[1]);
         this.eyeUniforms = createEyeUniforms();
         this.mouthUniforms = {
             uTeethColor: { value: new THREE.Color(0.8, 0.76, 0.68) },
@@ -287,7 +296,7 @@ export class HeadRenderer {
 
     _setDriverPersona(persona, info) {
         if (this.driver && typeof this.driver.setPersona === 'function') {
-            this.driver.setPersona({ seed: persona.seedKey, energy: persona.energy, tone: info?.tone, personality: info?.personality });
+            this.driver.setPersona({ seed: persona.seedKey, energy: persona.energy, tone: info?.tone, personality: info?.personality, idle: persona.idle });
         }
     }
 
@@ -512,7 +521,8 @@ export class HeadRenderer {
         const asset = this.asset;
         const ranges = asset.meta.ranges;
         const neutralNormals = this._neutralNormals || (this._neutralNormals = asset.sourceNormals(asset.sourcePositions));
-        built.baked = asset.bakeIdentity(persona.identity, positions => sculptIdentity(positions, neutralNormals, ranges, persona));
+        const anatomy = { landmarks: asset.landmarks, irisRanges: asset.meta.irisRanges, sourcePart: asset.sourcePart, parts: asset.parts };
+        built.baked = asset.bakeIdentity(persona.identity, positions => sculptIdentity(positions, neutralNormals, ranges, persona, anatomy));
         yield 'identity';
         built.bakedNormals = asset.sourceNormals(built.baked);
         built.landmarks = this._measureHeadLandmarks(built.baked);
@@ -701,6 +711,7 @@ export class HeadRenderer {
         const t0 = performance.now();
         const persona = built.persona;
         this.persona = persona;
+        this.idleStyle = new IdleStyle(persona.idle, persona.seed);
         this.asset.applyToGeometry(this.headGeometry, built.baked);
         this.baked = built.baked;
         this._applyHeadLandmarks(built.landmarks);
@@ -1053,25 +1064,85 @@ export class HeadRenderer {
         this._raf = requestAnimationFrame(this._loop);
     }
 
-    _applyFrame(frame) {
+    /**
+     * Persona layer under the animation: the habitual resting expression
+     * (with the mouth part fading out as speech uses the mouth), the upper
+     * lip lift that shows the incisors when the jaw opens, and (live frames
+     * only) the idle mannerisms. Returns a new blendshape map; the driver's
+     * frame is not modified.
+     */
+    _personaShapes(frame, idle) {
+        const src = frame.blendshapes || {};
+        const bs = {};
+        for (const k in src) bs[k] = +src[k] || 0;
+        const p = this.persona;
+        const add = (k, v) => { if (v) bs[k] = (bs[k] || 0) + v; };
+        const rest = p && p.rest;
+        const jaw = bs.jawOpen || 0;
+        // Mouth rest tone gives way to articulation (open, rounded or closed lips).
+        const mouthFade = 1 - Math.min(1, jaw * 3 + (bs.mouthFunnel || 0) * 2 + (bs.mouthPucker || 0) * 2 + (bs.mouthClose || 0) * 2);
+        const side = rest ? Math.max(-1, Math.min(1, rest.side || 0)) : 0;
+        add('mouthSmileLeft', RESTING_SMILE + (rest ? rest.smile * (1 + side * 0.4) : 0) * (0.6 + 0.4 * mouthFade));
+        add('mouthSmileRight', RESTING_SMILE + (rest ? rest.smile * (1 - side * 0.4) : 0) * (0.6 + 0.4 * mouthFade));
+        if (rest) {
+            add('browInnerUp', rest.browInnerUp);
+            add('browOuterUpLeft', rest.browOuterUp * (1 + side * 0.5));
+            add('browOuterUpRight', rest.browOuterUp * (1 - side * 0.5));
+            add('browDownLeft', rest.browDown);
+            add('browDownRight', rest.browDown);
+            add('eyeSquintLeft', rest.squint);
+            add('eyeSquintRight', rest.squint);
+            add('eyeWideLeft', rest.wide);
+            add('eyeWideRight', rest.wide);
+            add('cheekSquintLeft', rest.cheekSquint);
+            add('cheekSquintRight', rest.cheekSquint);
+            add('noseSneerLeft', rest.sneer);
+            add('noseSneerRight', rest.sneer);
+            add('mouthFrownLeft', rest.frown * mouthFade);
+            add('mouthFrownRight', rest.frown * mouthFade);
+            add('mouthPressLeft', rest.press * mouthFade);
+            add('mouthPressRight', rest.press * mouthFade);
+            add('mouthDimpleLeft', rest.dimple * mouthFade);
+            add('mouthDimpleRight', rest.dimple * mouthFade);
+            add('jawForward', rest.jawForward * mouthFade);
+            add('mouthRollLower', rest.lipRoll * mouthFade);
+        }
+        // The jaw-open shape drags the upper lip down over the incisors (none
+        // showed even wide open). Lift it with the jaw, by the persona's
+        // incisor display (younger / female faces show more).
+        const show = p && typeof p.incisorShow === 'number' ? p.incisorShow : 1.5;
+        const lift = Math.min(0.45, jaw * 0.9 * (0.35 + 0.18 * show));
+        add('mouthUpperUpLeft', lift * 0.45);
+        add('mouthUpperUpRight', lift * 0.45);
+        add('mouthShrugUpper', lift * 0.5);
+        if (idle) {
+            for (const k in idle.shapes) add(k, idle.shapes[k]);
+            if (idle.blink) {
+                bs.eyeBlinkLeft = Math.max(bs.eyeBlinkLeft || 0, idle.blink);
+                bs.eyeBlinkRight = Math.max(bs.eyeBlinkRight || 0, idle.blink);
+            }
+        }
+        for (const k in bs) bs[k] = Math.max(0, Math.min(1, bs[k]));
+        return bs;
+    }
+
+    _applyFrame(frame, idle = null) {
         const infl = this.influences;
         infl.fill(0);
-        const bs = frame.blendshapes || {};
+        const bs = this._personaShapes(frame, idle);
         const jawScale = 0.9;
         // Slight resting upper-lid droop: the source rig's neutral eyes are wide open.
         // Fades as the gaze drops: eyeLookDown already lowers the lids.
         const lookDown = Math.max(+bs.eyeLookDownLeft || 0, +bs.eyeLookDownRight || 0);
         // Younger faces have firmer lids: less droop (older faces keep 0.17).
         const ageT = this.persona ? this.persona.ageT : 0.6;
-        const lidRest = (0.11 + 0.07 * Math.min(1, ageT)) * (1 - Math.min(1, lookDown * 1.5));
+        const lidDroop = this.persona && this.persona.rest ? this.persona.rest.lidDroop || 0 : 0;
+        const lidRest = Math.max(0, 0.11 + 0.07 * Math.min(1, ageT) + lidDroop) * (1 - Math.min(1, lookDown * 1.5));
         // Lids move together (only a trace of per-side difference survives),
         // so expression noise never leaves one eye half-closed.
         const blinkAvg = ((+bs.eyeBlinkLeft || 0) + (+bs.eyeBlinkRight || 0)) * 0.5;
         for (const entry of this.morphMap) {
             let w = +bs[entry.name] || 0;
-            // Resting muscle tone: the source neutral has slightly downturned
-            // mouth corners, which reads as a sulking mannequin at rest.
-            if (entry.name === 'mouthSmileLeft' || entry.name === 'mouthSmileRight') w += RESTING_SMILE;
             if (entry.name === 'eyeLookDownLeft' || entry.name === 'eyeLookDownRight') {
                 // The source rig's look-down lid travel assumes a larger eye
                 // rotation than the gaze pitch the engine drives (0.5 rad at
@@ -1094,10 +1165,17 @@ export class HeadRenderer {
         }
         this.mouthUniforms.uMouthOpen.value = Math.max(0, (+bs.jawOpen || 0) - (+bs.mouthClose || 0) * 0.8);
         const head = frame.head || {};
-        this.deformUniforms.uHeadEuler.value.set(+head.pitch || 0, +head.yaw || 0, +head.roll || 0);
-        this.deformUniforms.uHeadOffset.value.set(+head.x || 0, +head.y || 0, +head.z || 0);
+        // Idle style: per-person scale of the driver's head and eye motion
+        // plus the additive sway / tilt / weight shift / gaze drifts.
+        const hs = idle ? idle.headScale : 1, ih = idle ? idle.head : null;
+        this.deformUniforms.uHeadEuler.value.set(
+            (+head.pitch || 0) * hs + (ih ? ih.pitch : 0),
+            (+head.yaw || 0) * hs + (ih ? ih.yaw : 0),
+            (+head.roll || 0) * hs + (ih ? ih.roll : 0));
+        this.deformUniforms.uHeadOffset.value.set((+head.x || 0) + (ih ? ih.x : 0), (+head.y || 0) + (ih ? ih.y : 0), +head.z || 0);
         // Eye rotation from gaze (eye-in-head); eyeLook* morphs only shape the lids.
-        const gaze = frame.gaze || {};
+        const g0 = frame.gaze || {};
+        const gaze = idle ? { yaw: (+g0.yaw || 0) * idle.gazeScale + idle.gaze.yaw, pitch: (+g0.pitch || 0) * idle.gazeScale + idle.gaze.pitch } : g0;
         // Converge on the camera: each eye turns by atan(half IPD / distance).
         const camDist = this.cameraBase ? Math.max(0.5, this.cameraBase.z) : 2;
         const halfIpd = this.headInfo ? Math.abs(this.headInfo.eyeCentres[0].x) : 0.031;
@@ -1127,8 +1205,10 @@ export class HeadRenderer {
             }
         }
         this.lastFrame = frame;
-        this._applyFrame(frame);
-        if (this.wardrobe && this.wardrobe.update) this.wardrobe.update(frame, this.clock);
+        // Idle mannerisms only on live frames (lab overrides stay exact).
+        const idle = !this.frameOverride && this.idleStyle ? this.idleStyle.update(dt, frame) : null;
+        this._applyFrame(frame, idle);
+        if (this.wardrobe && this.wardrobe.update) this.wardrobe.update(idle ? { ...frame, head: { ...(frame.head || {}), x: (+(frame.head || {}).x || 0) + idle.head.x } } : frame, this.clock);
         this.deformUniforms.uTime.value = this.clock;
         // Very slow camera drift (operator on a fluid head).
         const t = this.clock;

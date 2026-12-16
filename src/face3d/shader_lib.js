@@ -140,7 +140,14 @@ float seimasSoftShadow( sampler2DShadow shadowMap, vec2 shadowMapSize, float sha
     #endif
     if ( shadowCoord.x < 0.0 || shadowCoord.x > 1.0 || shadowCoord.y < 0.0 || shadowCoord.y > 1.0 || shadowCoord.z > 1.0 ) return 1.0;
     vec2 radius = shadowRadius / shadowMapSize;
-    float phi = interleavedGradientNoise( gl_FragCoord.xy ) * PI2;
+    #ifdef SEIMAS_SHADOW_STATIC
+        // Smooth surfaces (eyeball, teeth): a fixed tap pattern. Per-pixel
+        // rotation noise shows there as a fine dot grid; 16 bilinear PCF
+        // taps over the wide radius are smooth enough without it.
+        const float phi = 0.0;
+    #else
+        float phi = interleavedGradientNoise( gl_FragCoord.xy ) * PI2;
+    #endif
     float shadow = 0.0;
     for ( int k = 0; k < 16; k ++ ) {
         shadow += texture( shadowMap, vec3( shadowCoord.xy + vogelDiskSample( k, 16, phi ) * radius, shadowCoord.z ) );

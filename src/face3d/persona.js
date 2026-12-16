@@ -73,7 +73,7 @@ function pickWeighted(rng, entries) {
 // model, measured from landmark distances (jaw/face height/brow ridge/nose
 // up, lip height down). Used to keep shape cues consistent with gender.
 const IDENTITY_DIMORPHISM = [-3.7, 0.9, -0.2, 0.9, 1.4, -0.7, -1.1, -0.3, 0.6, 0, -0.1, 0.2];
-const IDENTITY_SIGMA = [0.62, 0.72, 0.76, 0.76, 0.8, 0.8, 0.8, 0.8];
+const IDENTITY_SIGMA = [0.72, 0.82, 0.86, 0.86, 0.9, 0.9, 0.9, 0.9];
 // Modes of the head model that are purely left/right antisymmetric (measured
 // by mirroring the neutral mesh). At full weight they give lopsided eyes and
 // lids, so only a trace of natural asymmetry is kept.
@@ -89,12 +89,14 @@ const IDENTITY_ANTISYMMETRIC = new Set([9, 20, 25, 28]);
 // averaged, over-symmetric mean face, which reads as a doll.
 function constrainIdentity(raw, female, rng, character = 0) {
     const id = raw.map((g, i) => {
-        const sigma = IDENTITY_ANTISYMMETRIC.has(i) ? 0.12 + 0.1 * character
-            : (i < IDENTITY_SIGMA.length ? IDENTITY_SIGMA[i] : 0.82) * (i >= 4 ? 1 + 0.22 * character : 1);
+        // Local feature modes (4+) at close to their full statistical
+        // spread: shrunk further, every face collapsed towards the mean.
+        const sigma = IDENTITY_ANTISYMMETRIC.has(i) ? 0.22 + 0.08 * character
+            : (i < IDENTITY_SIGMA.length ? IDENTITY_SIGMA[i] : 0.95) * (i >= 4 ? 1.12 + 0.15 * character : 1);
         return Math.max(-2.0, Math.min(2.0, g * sigma));
     });
     let norm = Math.hypot(...id);
-    const maxNorm = 4.9 + 0.5 * character;
+    const maxNorm = 5.6 + 0.4 * character;
     if (norm > maxNorm) {
         for (let i = 0; i < id.length; i++) id[i] *= maxNorm / norm;
     }
@@ -299,6 +301,83 @@ function deriveHairDetail(rng, { female, ageT, hairStyle, facialHair, finalGrey 
     return { hair, brows, lashes, facialHair: facialHairDetail };
 }
 
+// Facial structure families, resting expression and idle mannerisms, on
+// their own random stream (every other trait stays as it was). All values
+// are synthetic draws shaped only by sex and age; nothing is fitted to a
+// real person.
+function deriveFaceStyle(seed, { female, ageT, energy }) {
+    const rng = mulberry32(seed ^ 0x3d5f9a17);
+    const g = () => Math.max(-2.2, Math.min(2.2, gaussian(rng)));
+    const u = () => rng();
+    const sex = female ? -1 : 1;
+    // Structure: unitless, ~N(0, 1) with sex/age shifts; sculpt.js maps
+    // each to millimetres inside anatomically plausible ranges.
+    const structure = {
+        eyeSpacing: g() * 0.9,
+        eyeTilt: g() * 0.8 + (female ? 0.25 : 0) - ageT * 0.35,     // + = outer canthus up
+        eyeDepth: g() * 0.8 + ageT * 0.3 + sex * 0.15,              // + = deeper set
+        noseLength: g() * 0.9 + sex * 0.25 + ageT * 0.25,
+        noseBridge: g() * 0.9 + sex * 0.3,
+        noseWidth: g() * 0.85 + sex * 0.35 + ageT * 0.2,
+        noseTip: g() * 0.85,                                         // + = upturned
+        noseHump: Math.max(0, g() * 0.9 + sex * 0.3),
+        chinProjection: g() * 0.9 + sex * 0.25,
+        chinHeight: g() * 0.85 + sex * 0.3,
+        chinWidth: g() * 0.85 + sex * 0.45,
+        cheekbones: g() * 0.9,
+        lipFullness: g() * 0.8 + (female ? 0.2 : -0.15) - ageT * 0.45,
+        mouthWidth: g() * 0.85,
+        philtrum: g() * 0.8 + ageT * 0.4 + sex * 0.2,               // + = longer upper lip
+        faceWidth: g() * 0.85,
+        lowerFace: g() * 0.85 + sex * 0.2,                           // + = longer lower face
+        browHeight: g() * 0.8 - sex * 0.25 - ageT * 0.2,
+        asymmetry: g()                                               // signed, mild
+    };
+    // Resting expression (ARKit weights under the animation): habitual
+    // muscle tone. A few traits per person, mostly small.
+    const pick = (p, lo, hi) => (u() < p ? lo + u() * (hi - lo) : 0);
+    const rest = {
+        browInnerUp: pick(0.35, 0.05, 0.22),
+        browOuterUp: pick(0.25, 0.04, 0.16),
+        browDown: pick(0.3, 0.05, 0.2 + ageT * 0.1),
+        smile: pick(0.55, 0.04, 0.2) + (female ? 0.03 : 0),
+        frown: pick(0.2 + ageT * 0.25, 0.04, 0.14),
+        press: pick(0.35, 0.06, 0.25),
+        squint: pick(0.4, 0.06, 0.28),
+        wide: pick(0.2, 0.04, 0.16),
+        lidDroop: (u() - 0.5) * 0.09,                                // +/- on top of the age droop
+        cheekSquint: pick(0.25, 0.04, 0.16),
+        dimple: pick(0.25, 0.04, 0.18),
+        jawForward: pick(0.2, 0.03, 0.12),
+        lipRoll: pick(0.2, 0.04, 0.14),
+        sneer: pick(0.15, 0.03, 0.1),
+        side: g() * 0.5                                              // one-sided habit (smile/brow), signed
+    };
+    // Upper incisor display when the mouth opens (mm): younger and female
+    // faces show more, older men barely any.
+    const incisorShow = Math.max(0, 1.6 + (female ? 0.8 : 0) - ageT * 1.6 + g() * 0.5);
+    // Idle mannerisms (listening and between phrases).
+    const idle = {
+        blinkInterval: 2.6 + u() * 3.2,                             // mean seconds between blinks
+        doubleBlink: 0.05 + u() * 0.2,
+        blinkSpeed: 0.85 + u() * 0.35,
+        saccade: 0.6 + u() * 0.8,                                   // amplitude scale
+        saccadeRate: 0.6 + u() * 0.9,
+        gazeAversion: u() * 0.7,                                    // drifts of gaze down/aside
+        sway: 0.5 + u() * 0.9 + energy * 0.4,                      // micro head sway scale
+        swayFreq: 0.7 + u() * 0.6,
+        tilt: g() * 0.025,                                          // habitual head tilt (rad)
+        nod: 0.6 + u() * 0.8,
+        breath: 0.8 + u() * 0.5,                                    // depth scale
+        breathRate: 0.21 + u() * 0.08,                              // Hz (~13-17 per minute)
+        browMicro: u(),
+        mouthMicro: u(),
+        weightShift: 0.4 + u() * 0.9,
+        phase: u() * 1000
+    };
+    return { structure, rest, incisorShow, idle };
+}
+
 // Extra tailoring details on their own random stream (keeps other traits stable).
 function wardrobeExtras(seed, tiePattern, tieColor, accent) {
     const r = mulberry32(seed ^ 0x7e11a5);
@@ -421,6 +500,8 @@ export function derivePersona(info = {}) {
     const energy = /emocing|aistring|kovoting|energing|aktyv|ugning|griezt/.test(personaText) ? 0.75
         : /ram|santur|diplomat|analit|nuosekl|dalykisk/.test(personaText) ? 0.35 : 0.5;
 
+    const style = deriveFaceStyle(seed, { female, ageT, energy });
+
     return {
         seedKey,
         seed,
@@ -430,6 +511,10 @@ export function derivePersona(info = {}) {
         age,
         ageT,
         identity: plausibleIdentity,
+        face: style.structure,
+        rest: style.rest,
+        incisorShow: style.incisorShow,
+        idle: style.idle,
         build: {
             // Female heads ~96% of male; the torso is scaled separately
             // (TorsoModel divides this base out) so the head is not dwarfed.

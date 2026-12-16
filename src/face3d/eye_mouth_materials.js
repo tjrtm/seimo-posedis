@@ -149,11 +149,13 @@ const EYE_ALBEDO = /* glsl */`
     float cosA = along / max(length(l), 1e-5);
     float periphery = smoothstep(0.88, 0.3, cosA);
     float sideways = abs(dot(normalize(perp + 1e-6), refU));
-    float corner = periphery * smoothstep(0.3, 0.9, sideways);
-    vec3 sclera = uScleraTint * mix(1.0, 0.74, periphery);
-    sclera *= mix(vec3(1.0), vec3(1.0, 0.955, 0.86), periphery * (0.3 + 0.7 * ageE));
-    sclera *= mix(vec3(1.0), vec3(1.0, 0.85, 0.83), corner * (0.4 + 0.35 * uScleraRed));
-    sclera *= mix(vec3(1.0), vec3(0.975, 0.99, 1.02), (1.0 - periphery) * (1.0 - ageE));
+    // Across the visible part (between the lids): limbus .. eye corners.
+    float outward = smoothstep(0.86, 0.55, cosA);
+    float corner = outward * smoothstep(0.3, 0.9, sideways);
+    vec3 sclera = uScleraTint * mix(1.0, 0.74, periphery) * (1.0 - 0.06 * outward);
+    sclera *= mix(vec3(1.0), vec3(1.0, 0.95, 0.85), outward * (0.25 + 0.6 * ageE));
+    sclera *= mix(vec3(1.0), vec3(1.0, 0.86, 0.84), corner * (0.35 + 0.35 * uScleraRed));
+    sclera *= mix(vec3(1.0), vec3(0.975, 0.99, 1.02), (1.0 - outward) * (1.0 - ageE));
     // Low-frequency mottling (no flat fill).
     sclera *= 0.95 + 0.1 * eyeNoise(vec2(ang * 2.2, cosA * 7.0) + seed);
     // Vessels: ridges of anisotropic noise run roughly from the corners
@@ -166,11 +168,11 @@ const EYE_ALBEDO = /* glsl */`
     float wob = 0.35 * eyeNoise(vec2(cosA * 11.0, ang * 1.5) + seed * 1.7);
     float v1 = 1.0 - abs(2.0 * eyeRadialNoise(ang + wob * 0.2, cosA * 2.4 + seed, 34.0, 1.0) - 1.0);
     float v2 = 1.0 - abs(2.0 * eyeRadialNoise(ang - wob * 0.3, cosA * 4.0 + seed * 2.3, 86.0, 1.0) - 1.0);
-    float vessel = pow(v1, 18.0) * 0.8 + pow(v2, 26.0) * 0.45;
-    float vMask = smoothstep(0.25, 0.75, periphery) * (0.35 + 0.65 * smoothstep(0.4, 0.95, sideways));
-    float vAmt = vMask * (0.18 + 0.4 * uScleraRed);
+    float vessel = pow(v1, 10.0) * 0.9 + pow(v2, 16.0) * 0.5;
+    float vMask = smoothstep(0.15, 0.8, outward) * (0.3 + 0.7 * smoothstep(0.4, 0.95, sideways));
+    float vAmt = vMask * (0.35 + 0.5 * uScleraRed);
     vec3 vesselC = vec3(0.5, 0.17, 0.15) * dot(sclera, vec3(0.3, 0.55, 0.15)) * 1.6;
-    sclera = mix(sclera, vesselC, clamp(vessel * vAmt * vVis, 0.0, 0.55));
+    sclera = mix(sclera, vesselC, clamp(vessel * vAmt * vVis, 0.0, 0.6));
     sclera *= mix(vec3(1.0), vec3(1.0, 0.94, 0.93), vAmt * (1.0 - vVis) * 0.5);
     // Limbal transition: a soft, slightly cool darkening around the cornea.
     float limbSoft = smoothstep(1.5, 1.0, ir) * front;
@@ -230,7 +232,7 @@ export function createInnerEyeMaterial(deformUniforms, eyeUniforms) {
     });
     patchHeadMaterial(material, deformUniforms, {
         cacheKey: 'inner-eye',
-        defines: { SEIMAS_EYES: '' },
+        defines: { SEIMAS_EYES: '', SEIMAS_SHADOW_STATIC: '' },
         uniforms: eyeUniforms,
         vertexPars: EYE_VERTEX_PARS,
         vertexPost: EYE_VERTEX_POST,
@@ -263,9 +265,9 @@ void RE_Direct_Wet( const in IncidentLight directLight, const in vec3 geometryPo
     vec3 upV = normalize( ( viewMatrix * vec4( 0.0, 1.0, 0.0, 0.0 ) ).xyz );
     vec3 ex = normalize( cross( upV, L ) );
     vec3 ey = cross( L, ex );
-    vec2 wa = vec2( dot( R, ex ), dot( R, ey ) ) / vec2( 0.12, 0.15 );
+    vec2 wa = vec2( dot( R, ex ), dot( R, ey ) ) / vec2( 0.14, 0.17 );
     float sq = pow( pow( abs( wa.x ), 4.0 ) + pow( abs( wa.y ), 4.0 ), 0.25 );
-    float win = smoothstep( 1.0, 0.7, sq ) * step( 0.0, dot( R, L ) ) * ( 0.85 + 0.15 * clamp( wa.y, -1.0, 1.0 ) );
+    float win = smoothstep( 1.0, 0.4, sq ) * step( 0.0, dot( R, L ) ) * ( 0.85 + 0.15 * clamp( wa.y, -1.0, 1.0 ) );
     vec3 Fw = F_Schlick( material.specularColor, material.specularF90, dotNV );
     reflectedLight.directSpecular += directLight.color * dotNL * Fw * win * WET_WINDOW;
     return;
@@ -301,7 +303,7 @@ export function createCorneaMaterial(deformUniforms) {
     });
     return patchHeadMaterial(material, deformUniforms, {
         cacheKey: 'cornea',
-        defines: { SEIMAS_EYES: '', WET_WIDEN: '0.03', WET_MAX: '60.0', WET_WINDOW: '30.0' },
+        defines: { SEIMAS_EYES: '', WET_WIDEN: '0.03', WET_MAX: '60.0', WET_WINDOW: '20.0' },
         fragmentReplace: [['#include <lights_physical_pars_fragment>', WET_DIRECT]]
     });
 }
@@ -324,7 +326,7 @@ export function createTearLineMaterial(deformUniforms) {
     });
     return patchHeadMaterial(material, deformUniforms, {
         cacheKey: 'tear',
-        defines: { SEIMAS_EYES: '', WET_WIDEN: '0.04', WET_MAX: '18.0' },
+        defines: { SEIMAS_EYES: '', SEIMAS_SHADOW_STATIC: '', WET_WIDEN: '0.04', WET_MAX: '18.0' },
         vertexPars: 'varying vec3 vTearRest;\n',
         vertexPost: 'vTearRest = position;\n',
         fragmentPars: 'varying vec3 vTearRest;\n',
@@ -488,7 +490,7 @@ export function createTeethMaterial(deformUniforms, mouthUniforms) {
     });
     return patchHeadMaterial(material, deformUniforms, {
         cacheKey: 'teeth',
-        defines: { SEIMAS_EYES: '' },
+        defines: { SEIMAS_EYES: '', SEIMAS_SHADOW_STATIC: '' },
         uniforms: mouthUniforms,
         vertexPars: 'varying vec3 vRest;\n' + MOUTH_FWD_VARYING,
         vertexPost: 'vRest = position;\n' + MOUTH_FWD_VERTEX,
@@ -552,7 +554,7 @@ export function createMouthMaterial(deformUniforms, mouthUniforms) {
     });
     return patchHeadMaterial(material, deformUniforms, {
         cacheKey: 'mouth',
-        defines: { SEIMAS_EYES: '' },
+        defines: { SEIMAS_EYES: '', SEIMAS_SHADOW_STATIC: '' },
         uniforms: mouthUniforms,
         vertexPars: 'varying vec3 vRest;\nvarying float vPartM;\n' + MOUTH_FWD_VARYING,
         vertexPost: 'vRest = position;\nvPartM = aPart;\n' + MOUTH_FWD_VERTEX,
@@ -588,8 +590,8 @@ export function createMouthMaterial(deformUniforms, mouthUniforms) {
                 float tip = smoothstep(0.08, 0.105, vRest.z);
                 float side = smoothstep(0.008, 0.02, abs(vRest.x));
                 float groove = exp(-pow(vRest.x / 0.0022, 2.0)) * (1.0 - tip);
-                vec3 tongue = mix(vec3(0.52, 0.22, 0.22), vec3(0.6, 0.27, 0.27), max(tip, side * 0.6));
-                tongue *= 1.0 + 0.16 * pap + 0.06 * pap2;
+                vec3 tongue = mix(vec3(0.6, 0.27, 0.27), vec3(0.68, 0.33, 0.32), max(tip, side * 0.6));
+                tongue *= 1.0 + 0.24 * pap + 0.08 * pap2;
                 float coat = (1.0 - tip) * (1.0 - side) * smoothstep(0.1, 0.6, depth) * (0.8 + 0.4 * pap2);
                 tongue = mix(tongue, vec3(0.56, 0.4, 0.38), coat * 0.12);
                 tongue *= 1.0 - 0.2 * groove;
