@@ -7,6 +7,8 @@ import * as THREE from 'three';
 // Share of the mandible's rigid jaw-open motion the tongue follows (the rest
 // keeps the source shape's own tongue motion).
 const TONGUE_JAW_FOLLOW = 0.7;
+// Share of the identity offset around the eyes replaced by the eyeball's own.
+const EYE_IDENTITY_DAMP = 0.85;
 
 function smoothstep(a, b, x) {
     const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
@@ -479,8 +481,65 @@ export class HeadAsset {
             const k = w * scale;
             for (let i = 0; i < out.length; i++) out[i] += data[i] * k;
         }
+        this._dampEyeIdentity(out);
         if (typeof extra === 'function') extra(out);
         return out;
+    }
+
+    /**
+     * The expression shapes (look-down lid travel, blinks) were built on the
+     * mean eye: once strong identity modes moved the lids relative to the
+     * eyeball, a lowered gaze sank the upper lid behind the cornea and the
+     * iris showed through it as a dark blob. Around each eye the identity
+     * offset is pulled towards the eyeball's own (rigid) offset, so the
+     * lid/eyeball relationship stays close to the mean while the eye region
+     * still moves, widens and tilts with the face (the structural eye
+     * families in sculpt.js are applied afterwards and move eyeball and lids
+     * together).
+     */
+    _dampEyeIdentity(out) {
+        const src = this.sourcePositions;
+        if (!this._eyeDamp) {
+            const r = this.meta.ranges;
+            const eyes = [r.eyeball_left, r.eyeball_right].filter(Boolean).map(([a, b]) => {
+                const c = [0, 0, 0];
+                for (let i = a; i < b; i++) for (let k = 0; k < 3; k++) c[k] += src[i * 3 + k];
+                return { a, b, c: c.map(v => v / Math.max(1, b - a)) };
+            });
+            const verts = [];
+            const weights = [];
+            for (let i = 0; i < this.sourceCount; i++) {
+                let total = 0;
+                const w = eyes.map(e => {
+                    if (i >= e.a && i < e.b) return 1;
+                    const d = Math.hypot(src[i * 3] - e.c[0], src[i * 3 + 1] - e.c[1], src[i * 3 + 2] - e.c[2]);
+                    return EYE_IDENTITY_DAMP * (1 - smoothstep(0.018, 0.034, d));
+                });
+                for (const v of w) total += v;
+                if (total <= 1e-4) continue;
+                if (total > 1) for (let k = 0; k < w.length; k++) w[k] /= total;
+                verts.push(i);
+                weights.push(...w);
+            }
+            this._eyeDamp = { eyes, verts: Int32Array.from(verts), weights: Float32Array.from(weights) };
+        }
+        const { eyes, verts, weights } = this._eyeDamp;
+        if (!eyes.length) return;
+        const offsets = eyes.map(e => {
+            const d = [0, 0, 0];
+            for (let i = e.a; i < e.b; i++) for (let k = 0; k < 3; k++) d[k] += out[i * 3 + k] - src[i * 3 + k];
+            return d.map(v => v / Math.max(1, e.b - e.a));
+        });
+        const n = eyes.length;
+        for (let j = 0; j < verts.length; j++) {
+            const i = verts[j] * 3;
+            for (let k = 0; k < 3; k++) {
+                const d = out[i + k] - src[i + k];
+                let nd = d;
+                for (let e = 0; e < n; e++) nd += weights[j * n + e] * (offsets[e][k] - d);
+                out[i + k] = src[i + k] + nd;
+            }
+        }
     }
 
     sourceNormals(sourcePositions, triangles = this.sourceTriangles) {

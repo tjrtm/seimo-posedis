@@ -431,4 +431,49 @@ export function sculptIdentity(positions, normals, ranges, persona, anatomy = nu
         positions[o + 1] = 0.02 + (y - 0.02) * s;
         positions[o + 2] = 0.03 + (z - 0.03) * s;
     }
+    if (ctx) sealLips(positions, ranges, anatomy, ctx);
+}
+
+/**
+ * Second lip-seal pass on the finished head. The seal in featureDelta is
+ * measured before sculpting; the later lip/chin balance, fullness and age
+ * terms reopen part of it (median 0.3 mm, up to 1.4 mm), enough to show a
+ * line of teeth on a closed mouth. Re-measure the inner-lip gap and close
+ * it the same way: upper lip down, lower lip up, fading out to the corners.
+ */
+function sealLips(P, ranges, anatomy, ctx) {
+    // The falloff starts at the lip margin, so a pass closes most but not
+    // all of a wider gap: a few passes converge.
+    for (let pass = 0; pass < 3; pass++) {
+        if (!sealPass(P, ranges, anatomy, ctx)) break;
+    }
+}
+
+function sealPass(P, ranges, anatomy, ctx) {
+    const lm = anatomy.landmarks;
+    const at = k => [P[lm[k] * 3], P[lm[k] * 3 + 1], P[lm[k] * 3 + 2]];
+    const up = [at(61), at(62), at(63)], lo = [at(67), at(66), at(65)];
+    const gaps = up.map((u, k) => u[1] - lo[k][1]);
+    if (Math.max(...gaps) <= 0.00015) return false;
+    const cl = at(48), cr = at(54);
+    const cornerX = (Math.abs(cl[0]) + Math.abs(cr[0])) / 2;
+    const yMid = (up[1][1] + lo[1][1]) / 2;
+    const zMin = up[1][2] - 0.03;
+    const [mouthStart, mouthEnd] = ranges.mouth_socket;
+    const faceEnd = ranges.face[1];
+    for (let i = 0; i < P.length / 3; i++) {
+        if (i >= faceEnd && (i < mouthStart || i >= mouthEnd)) continue;
+        const p = ctx.part ? ctx.part[i] : -1;
+        if (p === ctx.teeth || p === ctx.gums || p === ctx.tongue) continue;
+        const o = i * 3;
+        const x = P[o], y = P[o + 1], z = P[o + 2];
+        if (z < zMin || Math.abs(y - yMid) > 0.012) continue;
+        const g = x < 0 ? gaps[0] + (gaps[1] - gaps[0]) * smoothstep(-0.01, 0, x) : gaps[1] + (gaps[2] - gaps[1]) * smoothstep(0, 0.01, x);
+        const close = Math.max(0, g - 0.0001) * (1 - smoothstep(0.012, cornerX, Math.abs(x))) * smoothstep(zMin, zMin + 0.01, z);
+        if (close <= 0) continue;
+        const half = close * 0.5;
+        if (y >= yMid) P[o + 1] -= half * (1 - smoothstep(0.0005, 0.009, y - yMid));
+        else P[o + 1] += half * (1 - smoothstep(0.0005, 0.011, yMid - y));
+    }
+    return true;
 }

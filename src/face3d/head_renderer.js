@@ -526,7 +526,6 @@ export class HeadRenderer {
         yield 'identity';
         built.bakedNormals = asset.sourceNormals(built.baked);
         built.landmarks = this._measureHeadLandmarks(built.baked);
-        built.lidScale = this._lidFollowLimit(built.baked, built.landmarks);
         yield 'landmarks';
 
         // Clothing first: hair collides with it.
@@ -732,7 +731,6 @@ export class HeadRenderer {
         e.uScleraRed.value = 0.2 + persona.ageT * 0.5;
         this.mouthUniforms.uTeethColor.value.setRGB(...persona.teeth);
         this.lashUniforms.uLashDensity.value = persona.female ? 1.0 : 0.9;
-        this.lidScale = built.lidScale || 1;
 
         this.wardrobe = built.wardrobe;
         this.torso = built.wardrobe.torso;
@@ -759,86 +757,6 @@ export class HeadRenderer {
         this.eyeUniforms.uEyeAxis.value[1].copy(lm.axes[1]);
         this.headInfo = lm.headInfo;
         this.focusPoint = lm.focusPoint;
-    }
-
-    /**
-     * Largest share of the look-down lid travel this head can take without
-     * the upper lid sinking into the down-turned eye (the iris then shows
-     * through the lid as a dark patch). Identity shape changes how tightly
-     * the lid wraps the cornea, so it is measured per head: upper-lid skin
-     * with the look-down and blink shapes applied (the weights _applyFrame
-     * produces at full and 60% look-down) against the cornea/sclera shell
-     * turned down by the matching gaze pitch. Pure; CPU, a few ms.
-     */
-    _lidFollowLimit(baked, landmarks) {
-        const asset = this.asset;
-        const r = asset.meta.ranges;
-        const morph = this._ensureMorphSource();
-        const idx = name => asset.expressionIndex(name);
-        const sides = [
-            { look: morph[idx('eyeLookDown_L')], blink: morph[idx('eyeBlink_L')], shell: r.eyeball_left },
-            { look: morph[idx('eyeLookDown_R')], blink: morph[idx('eyeBlink_R')], shell: r.eyeball_right }
-        ];
-        if (sides.some(sd => !sd.look || !sd.blink)) return 1;
-        const shellPart = new Set([asset.parts.scleraLeft, asset.parts.scleraRight]);
-        const faceEnd = r.face[1];
-        // Test poses: [look-down blend weight, gaze pitch, blink weight].
-        const poses = [[1, 0.5, 0.5], [0.6, 0.3, 0.34], [0.8, 0.4, 0.42]];
-        let best = 1;
-        sides.forEach((sd, k) => {
-            const c = landmarks.eyeCentres[k];
-            // Outer eye surface samples (local, rest), as unit dirs + radius.
-            const dirs = [];
-            for (let i = sd.shell[0]; i < sd.shell[1]; i++) {
-                if (!shellPart.has(asset.sourcePart[i])) continue;
-                const x = baked[i * 3] - c.x, y = baked[i * 3 + 1] - c.y, z = baked[i * 3 + 2] - c.z;
-                const l = Math.hypot(x, y, z);
-                if (l > 1e-4) dirs.push(x / l, y / l, z / l, l);
-            }
-            if (!dirs.length) return;
-            const surface = (x, y, z) => {
-                const l = Math.hypot(x, y, z);
-                let rad = 0;
-                for (let j = 0; j < dirs.length; j += 4) {
-                    const d = (dirs[j] * x + dirs[j + 1] * y + dirs[j + 2] * z) / l;
-                    if (d > 0.9975) rad = Math.max(rad, dirs[j + 3]);          // within ~4 deg
-                }
-                return { l, rad };
-            };
-            // Upper-lid skin in front of the eye, clearly clear of it at rest.
-            const lid = [];
-            for (let i = 0; i < faceEnd; i++) {
-                const x = baked[i * 3] - c.x, y = baked[i * 3 + 1] - c.y, z = baked[i * 3 + 2] - c.z;
-                if (z < 0.002 || y < -0.004 || Math.hypot(x, y, z) > 0.02) continue;
-                if (!sd.look[i * 3 + 1] && !sd.blink[i * 3 + 1]) continue;
-                const s0 = surface(x, y, z);
-                if (s0.rad && s0.l - s0.rad > 0.0003) lid.push(i);
-            }
-            const clearOk = (scale, look, pitch, blink) => {
-                const wl = look * (LID_FOLLOW_GAIN - LID_FOLLOW_EASE * look) * scale;
-                const cp = Math.cos(pitch), sp = Math.sin(pitch);
-                for (const i of lid) {
-                    const x = baked[i * 3] - c.x + sd.look[i * 3] * wl + sd.blink[i * 3] * blink;
-                    const y = baked[i * 3 + 1] - c.y + sd.look[i * 3 + 1] * wl + sd.blink[i * 3 + 1] * blink;
-                    const z = baked[i * 3 + 2] - c.z + sd.look[i * 3 + 2] * wl + sd.blink[i * 3 + 2] * blink;
-                    // Into the eye's own frame: undo the downward rotation.
-                    const ly = cp * y + sp * z, lz = -sp * y + cp * z;
-                    const s1 = surface(x, ly, lz);
-                    if (s1.rad && s1.l < s1.rad + 0.00015) return false;
-                }
-                return true;
-            };
-            for (const [look, pitch, blink] of poses) {
-                if (clearOk(best, look, pitch, blink)) continue;
-                let lo = 0.2, hi = best;
-                for (let it = 0; it < 7; it++) {
-                    const mid = (lo + hi) / 2;
-                    if (clearOk(mid, look, pitch, blink)) lo = mid; else hi = mid;
-                }
-                best = lo;
-            }
-        });
-        return best;
     }
 
     /** Eye centres/axes, glasses and earring anchors of a baked head (pure). */
@@ -1231,7 +1149,7 @@ export class HeadRenderer {
                 // full weight), so at full weight the lowered lid sinks behind
                 // the cornea and the iris shows through it as a dark patch.
                 // Ease the lid travel off as the gaze drops.
-                w *= (LID_FOLLOW_GAIN - LID_FOLLOW_EASE * Math.min(1, Math.max(0, w))) * (this.lidScale || 1);
+                w *= LID_FOLLOW_GAIN - LID_FOLLOW_EASE * Math.min(1, Math.max(0, w));
             }
             if (entry.name === 'jawOpen' || entry.name === 'mouthClose') w *= jawScale;
             else if (entry.name === 'eyeBlinkLeft' || entry.name === 'eyeBlinkRight') {
