@@ -2,6 +2,17 @@
 
 Lietuvos Respublikos Seimo posėdžių simuliatorius su ChatGPT plano, OpenAI API, xAI (Grok) ir lokalia (Ollama + Speaches) integracija. Programa skirta naudoti savo kompiuteryje. Generuoja realistiškus parlamentinius posėdžius su visais 141 Seimo nariu.
 
+![Seimas AI Generator: gyvas posėdžio vaizdas su 3D sintetiniu kalbėtoju](docs/screenshots/ui-live-console.jpg)
+
+### Kas nauja / What's new
+
+- **3D kalbanti galva** – WebGL (three.js) sintetinis avataras kiekvienam kalbėtojui: oda su porų lygio detalėmis, plaukų gijos, akiniai, barzdos, apranga, lūpų sinchronizacija iš TTS garso arba vien iš teksto. / WebGL synthetic talking head per speaker with pore-level skin detail, strand hair, glasses, beards, wardrobe and lip-sync from TTS audio or text timing.
+- **Sintetinės tapatybės** – išvaizda deterministiškai generuojama iš vardo ir frakcijos; tikrų Seimo narių atvaizdai nenaudojami. / Looks are generated deterministically from name and party; no likenesses of real members.
+- **Transliacijos kadras** – interviu stambus planas, titrai (vardas, frakcija, citata) keičiasi kartu su veidu, kalbėtojai keičiami sklandžiu perėjimu. / Interview close-up framing, a lower third that changes with the face, dissolves between speakers.
+- **Prisitaikanti kokybė** – trys plaukų kokybės lygiai ir automatinis raiškos mažinimas silpnesniuose GPU; be WebGL2 rodomas 2D veidas. / Three hair tiers and automatic resolution scaling on weaker GPUs; 2D face fallback without WebGL2.
+- **Reali Seimo darbotvarkė** – nustatymuose galima pasirinkti tikrą darbotvarkės klausimą iš Seimo atvirų duomenų kaip posėdžio temą. / Optionally pick a real agenda item from Seimas open data as the session topic.
+- **ChatGPT plano režimas** ir atnaujinta šviesi sąsaja. / ChatGPT plan mode and a refreshed light interface.
+
 ## 🚀 Greitas startas
 
 ```bash
@@ -38,15 +49,25 @@ Išsamus vadovas: [ChatGPT plan session generation](docs/chatgpt-signin.md).
 
 ### Gyvas posėdžio vaizdas
 
-![Gyvas posėdžio transliacijos vaizdas su kalbančio veido animacija](docs/screenshots/ui-live-console.png)
+![Gyvas posėdžio transliacijos vaizdas su 3D kalbančia galva, titrais ir įvykių juosta](docs/screenshots/ui-live-console.jpg)
+
+### 3D kalbanti galva iš arti
+
+![Sintetinio kalbėtojo stambus planas su titrais salės fone](docs/screenshots/talking-head-closeup.jpg)
+
+### Sintetinės tapatybės
+
+Dvylika iš 141 deterministiškai sugeneruotų kalbėtojų – skirtingas amžius, šukuosenos, akiniai, barzdos ir apranga. Veidai sintetiniai ir neatkuria tikrų žmonių. / Twelve of the 141 deterministically generated speakers; the faces are synthetic and depict no real person.
+
+![Dvylikos sintetinių kalbėtojų galerija](docs/screenshots/talking-head-identities.jpg)
 
 ### Nustatymai ir generavimo tiekėjai
 
-![Nustatymų modalas su lokalaus, OpenAI ir xAI generavimo režimais](docs/screenshots/ui-settings-modal.png)
+![Nustatymų modalas su tema, realia Seimo darbotvarke ir Lokalaus, OpenAI, ChatGPT bei xAI tiekėjų kortelėmis](docs/screenshots/ui-settings-modal.jpg)
 
 ### Mobilus vaizdas
 
-![Mobilus Seimas AI Generator vaizdas su kalbančio veido scena](docs/screenshots/ui-mobile.png)
+<img src="docs/screenshots/ui-mobile.jpg" alt="Mobilus Seimas AI Generator vaizdas su 3D kalbančia galva" width="375">
 
 ## 🔑 Išbandymas be API rakto (offline peržiūra)
 
@@ -76,7 +97,7 @@ Visi konfigūracijos laukai dabar atidaromi per **⚙️ piktogramą** viršutin
   - For generating new sessions, one of: an authorized eligible ChatGPT account for plan usage, an OpenAI-compatible API key, an xAI (Grok) API key, or a local Ollama stack. Speech is configured separately.
   - Running Speaches server on the stakeholder device (`http://localhost:8000/v1`) with at least one Kokoro-derived TTS model downloaded (local mode only).
   - (For local simulations) An Ollama instance with the chosen LLM pulled locally (e.g., `ollama pull llama3.1:70b`).
-- **UI Highlights:** refreshed dark-corporate React interface with a settings modal (⚙️ icon), four provider cards (Local / OpenAI / ChatGPT / xAI Grok), a collapsible sidebar for wide-screen video, bilingual prompts, and contextual status badges improves stakeholder demos without extra configuration.
+- **UI Highlights:** refreshed light React interface with a dark broadcast stage with a settings modal (⚙️ icon), four provider cards (Local / OpenAI / ChatGPT / xAI Grok), a collapsible sidebar for wide-screen video, bilingual prompts, and contextual status badges improves stakeholder demos without extra configuration.
 - **Data Residency & Privacy:** Local mode stays on Ollama + Speaches. Remote mode calls the configured OpenAI-compatible Responses and TTS endpoints. Outputs and settings are stored locally in browser storage or session files. ChatGPT OAuth credentials are stored by the local Node integration in `.chatgpt/`; generation requests are sent to the selected provider.
 - **Evaluation Checklist:** 
   1. Run `npm install && npm run dev`, then open `http://localhost:5173`.
@@ -105,6 +126,11 @@ Visi konfigūracijos laukai dabar atidaromi per **⚙️ piktogramą** viršutin
 - Naršyklėje stenogramos atsisiunčiamos JSON formatu arba įrašomos pasirinktame aplanke naudojant Failų sistemos API, jeigu nenaudojate Node API.
 - `sessions/` kataloge kaupiama chronologinė posėdžių istorija JSON formatu ir garso išklotinėms paruoštuose aplankuose.
 
+### 🗓️ Reali Seimo darbotvarkė (pasirinktinai)
+- Nustatymų skiltyje **Reali Seimo darbotvarkė** pasirinkite sesiją ir posėdį – darbotvarkės klausimai įkeliami iš Seimo atvirų duomenų (`apps.lrs.lt/sip`, CC BY 4.0) tiesiai naršyklėje.
+- Pasirinktas klausimas tik užpildo temos lauką – jį galima redaguoti prieš generuojant; numatytoji tema lieka laisvai įvedama.
+- Duomenys kaupiami naršyklėje 6 val.; šaltiniui nepasiekiant naudojama paskutinė išsaugota kopija.
+
 ### 🌐 Dvikalbė generacija
 - Vienu jungikliu pasirinkite lietuvių (numatytoji) arba anglų kalbą
 - Parinktis veikia tiek GPT stenogramoms, tiek tiesioginiams atnaujinimams
@@ -117,8 +143,8 @@ Visi konfigūracijos laukai dabar atidaromi per **⚙️ piktogramą** viršutin
 - **🚀 xAI (Grok) režimas:** stenogramos kuriamos per OpenAI-suderinamą Grok `/chat/completions` endpointą (`grok-4`, `grok-4-fast`, `grok-3-mini` ir kt.), o balsai – per xAI Grok `/v1/tts` (balsai *Eve, Ara, Leo, Rex, Sal* priskiriami automatiškai pagal kalbėtojo lytį).
 - Visais režimais galima pasirinkti kalbą ir stenogramos modelį. API adresai, papildomi JSON ir audio nustatymai priklauso nuo tiekėjo; ChatGPT režimas naudoja fiksuotą OpenAI Responses adresą ir paskyros modelių sąrašą. Tiekėjas perjungiamas kortelėmis nustatymų modale.
 
-### 🌓 Moderni tamsi sąsaja
-- Visi komponentai perkurti į profesionalų, korporatyvinį dark theme dizainą.
+### 🌿 Moderni šviesi sąsaja
+- Šviesi, rami darbo erdvė su tamsiu transliacijos kadru kalbėtojui.
 - Aiškios kortelės, segmentuotas režimų perjungimas, fokusas į skaitomumą ir prieinamumą.
 - Patogūs statusiniai pranešimai (per Speaches/OpenAI) leidžia greitai diagnozuoti būseną.
 
