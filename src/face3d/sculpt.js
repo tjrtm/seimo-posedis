@@ -6,8 +6,6 @@
 const NECK_A = 0.06;
 const NECK_B = 0.059;
 const NECK_CZ = -0.0065;
-// Top of the neck-column clamp (just below the jaw angle).
-const NECK_CLAMP_TOP = -0.07;
 
 function gauss3(x, y, z, cx, cy, cz, r) {
     const dx = x - cx, dy = y - cy, dz = z - cz;
@@ -143,171 +141,19 @@ function youthStructure(x, y, z) {
     return n;
 }
 
-const clampU = (v, m = 1.8) => Math.max(-m, Math.min(m, v || 0));
-
-/**
- * Anchors (measured on the identity-shaped head, before sculpting) and the
- * persona's feature amounts for featureDelta. `anatomy` = { landmarks
- * (68-point indices), irisRanges, sourcePart, parts }.
- */
-function prepareFeatures(P, ranges, anatomy, persona) {
-    const f = persona.face || {};
-    const lm = anatomy && anatomy.landmarks;
-    if (!lm) return null;
-    const at = k => [P[lm[k] * 3], P[lm[k] * 3 + 1], P[lm[k] * 3 + 2]];
-    const eyes = (anatomy.irisRanges || []).map(([a, e]) => {
-        const c = [0, 0, 0];
-        for (let i = a; i < e; i++) { c[0] += P[i * 3]; c[1] += P[i * 3 + 1]; c[2] += P[i * 3 + 2]; }
-        return c.map(v => v / (e - a));
-    });
-    if (eyes.length !== 2) return null;
-    const tip = at(30), sn = at(33), menton = at(8);
-    const up = [at(61), at(62), at(63)], lo = [at(67), at(66), at(65)];
-    const cornerL = at(48), cornerR = at(54);
-    const stomionY = (up[1][1] + lo[1][1]) / 2;
-    // Lip seal: inner-lip gap at x ~ -10, 0, +10 mm (positive = apart).
-    const gaps = up.map((u, k) => u[1] - lo[k][1]);
-    // Mouth-corner droop below the inner lip line (positive = downturned).
-    const droop = stomionY - (cornerL[1] + cornerR[1]) / 2;
-    const s = persona.female ? -1 : 1;
-    return {
-        f, eyes, tip, sn, menton, stomionY, gaps,
-        cornerX: (Math.abs(cornerL[0]) + Math.abs(cornerR[0])) / 2, cornerY: (cornerL[1] + cornerR[1]) / 2,
-        cornerZ: (cornerL[2] + cornerR[2]) / 2,
-        // Lift the corners to a level (very slightly downturned) lip line;
-        // the source mean face rests in a pout.
-        cornerLift: Math.max(0, droop - 0.0003) * 0.9,
-        lipZ: up[1][2],
-        sex: s,
-        tongue: anatomy.parts ? anatomy.parts.tongue : -1,
-        gums: anatomy.parts ? anatomy.parts.gums : -1,
-        teeth: anatomy.parts ? anatomy.parts.teeth : -1,
-        part: anatomy.sourcePart || null
-    };
-}
-
-/**
- * Structural feature families (see persona deriveFaceStyle): smooth local
- * displacement fields around the eyes, nose, lips, chin, cheekbones and
- * brows, plus the neutral-mouth corrections (corner lift, lip seal).
- * Returns [dx, dy, dz] in metres for a non-eyeball vertex. Ranges stay
- * inside normal adult variation (a few millimetres, a few percent).
- */
-function featureDelta(x, y, z, ctx, interior) {
-    const f = ctx.f;
-    const ax = Math.abs(x), sx = x < 0 ? -1 : 1;
-    let dx = 0, dy = 0, dz = 0;
-    // --- eyes: spacing, canthal tilt, depth, mild vertical asymmetry.
-    const e = ctx.eyes[x > 0 ? 0 : 1];
-    const ex = x - e[0], ey = y - e[1], ez = z - e[2];
-    const er = Math.hypot(ex, ey * 1.15, ez * 0.8);
-    const wEye = 1 - smoothstep(0.016, 0.031, er);
-    if (wEye > 0 && !interior) {
-        const th = clampU(f.eyeTilt) * 0.045 * sx;                  // up to ~3.6 deg
-        dx += (sx * clampU(f.eyeSpacing) * 0.0016 - th * ey) * wEye;
-        dy += (th * ex + clampU(f.asymmetry, 2) * 0.00035 * sx) * wEye;
-        dz -= clampU(f.eyeDepth) * 0.0013 * wEye;
-    }
-    // --- brows: height (soft tissue only).
-    const wBrow = Math.exp(-((y - 0.06) ** 2) / (2 * 0.011 * 0.011)) * smoothstep(0.075, 0.095, z) * Math.exp(-(x * x) / (2 * 0.045 * 0.045));
-    if (!interior) dy += clampU(f.browHeight) * 0.0022 * wBrow * (1 - wEye * 0.6);
-    // --- nose (skin only).
-    if (!interior && z > 0.085) {
-        const noseMask = Math.exp(-(x * x) / (2 * 0.017 * 0.017)) * smoothstep(0.092, 0.106, z);
-        // Length: tip and columella slide down along the dorsum.
-        const along = smoothstep(0.036, 0.004, y) * (1 - smoothstep(-0.006, -0.016, y));
-        dy -= clampU(f.noseLength) * 0.003 * along * noseMask;
-        // Bridge height and dorsal hump.
-        const dorsum = Math.exp(-((y - 0.022) ** 2) / (2 * 0.011 * 0.011)) * Math.exp(-(x * x) / (2 * 0.008 * 0.008)) * smoothstep(0.1, 0.112, z);
-        const hump = Math.exp(-((y - 0.02) ** 2) / (2 * 0.005 * 0.005)) * Math.exp(-(x * x) / (2 * 0.005 * 0.005)) * smoothstep(0.11, 0.118, z);
-        dz += (clampU(f.noseBridge) * 0.0016 * dorsum + Math.min(1.8, f.noseHump || 0) * 0.0009 * hump);
-        // Ala width.
-        const ala = Math.exp(-((y - ctx.sn[1] - 0.004) ** 2) / (2 * 0.008 * 0.008)) * Math.exp(-(x * x) / (2 * 0.017 * 0.017)) * smoothstep(0.094, 0.104, z);
-        dx += x * 0.13 * clampU(f.noseWidth) * ala;
-        // Tip rotation (upturned / drooping).
-        const tipW = gauss3(x, y, z, ctx.tip[0], ctx.tip[1], ctx.tip[2], 0.0075);
-        dy += clampU(f.noseTip) * 0.0014 * tipW;
-        dz -= clampU(f.noseTip) * 0.0006 * tipW;
-    }
-    // --- lips: fullness (vermilion height about the stomion), width,
-    // upper lip length; the inner lip lining follows.
-    const mouthX = Math.exp(-(Math.max(0, ax - 0.012) ** 2) / (2 * 0.012 * 0.012));
-    const lipBand = smoothstep(ctx.stomionY - 0.016, ctx.stomionY - 0.009, y) * (1 - smoothstep(ctx.stomionY + 0.008, ctx.stomionY + 0.013, y));
-    const lipZ = smoothstep(0.085, 0.102, z);
-    const wLip = mouthX * lipBand * lipZ;
-    if (wLip > 0) {
-        dy += (y - ctx.stomionY) * 0.22 * clampU(f.lipFullness) * wLip;
-        dz += 0.0007 * clampU(f.lipFullness) * wLip * (interior ? 0.3 : 1);
-    }
-    const wMouth = Math.exp(-((y - ctx.stomionY) ** 2) / (2 * 0.011 * 0.011)) * smoothstep(0.07, 0.092, z) * Math.exp(-(Math.max(0, ax - 0.026) ** 2) / (2 * 0.01 * 0.01));
-    dx += x * 0.075 * clampU(f.mouthWidth) * wMouth;
-    // Upper lip length: the mouth slides down a little below the nose.
-    const below = smoothstep(ctx.sn[1] - 0.002, ctx.sn[1] - 0.012, y) * (1 - smoothstep(ctx.stomionY - 0.022, ctx.stomionY - 0.04, y)) * smoothstep(0.07, 0.09, z) * Math.exp(-(x * x) / (2 * 0.03 * 0.03));
-    dy -= clampU(f.philtrum) * 0.0012 * below;
-    // Neutral mouth: corners up to a level lip line (+ mild one-sided habit).
-    const corner = Math.exp(-((ax - ctx.cornerX) ** 2) / (2 * 0.0065 * 0.0065) - ((y - ctx.cornerY) ** 2) / (2 * 0.0065 * 0.0065)) * smoothstep(0.075, 0.092, z);
-    dy += ctx.cornerLift * corner * (1 + clampU(f.asymmetry, 2) * 0.12 * sx);
-    // Lip seal: close a resting gap between the inner lips.
-    const g = x < 0 ? ctx.gaps[0] + (ctx.gaps[1] - ctx.gaps[0]) * smoothstep(-0.01, 0, x) : ctx.gaps[1] + (ctx.gaps[2] - ctx.gaps[1]) * smoothstep(0, 0.01, x);
-    const close = Math.max(0, g - 0.0001) * (1 - smoothstep(0.012, ctx.cornerX, ax));
-    if (close > 0 && z > 0.085) {
-        const yMid = ctx.stomionY;
-        const half = close * 0.5;
-        if (y >= yMid) dy -= half * (1 - smoothstep(0.0005, 0.009, y - yMid));
-        else dy += half * (1 - smoothstep(0.0005, 0.011, yMid - y));
-    }
-    // --- chin: projection, height, width.
-    const chin = Math.exp(-(x * x) / (2 * 0.017 * 0.017) - ((y - ctx.menton[1] - 0.011) ** 2) / (2 * 0.012 * 0.012)) * smoothstep(0.07, 0.092, z);
-    dz += clampU(f.chinProjection) * 0.003 * chin;
-    dx += x * 0.13 * clampU(f.chinWidth) * chin;
-    const lowChin = smoothstep(ctx.stomionY - 0.012, ctx.menton[1] + 0.004, y) * (1 - smoothstep(ctx.menton[1] - 0.004, ctx.menton[1] - 0.022, y)) * smoothstep(0.03, 0.075, z) * Math.exp(-(x * x) / (2 * 0.035 * 0.035));
-    dy -= clampU(f.chinHeight) * 0.0026 * lowChin;
-    // --- cheekbones (malar prominence and zygomatic arch).
-    if (!interior) {
-        const malar = gauss3(ax, y, z, 0.045, 0.012, 0.083, 0.012) + 0.8 * gauss3(ax, y, z, 0.06, 0.017, 0.062, 0.011);
-        const cb = clampU(f.cheekbones) * 0.002 * malar;
-        dx += sx * cb * 0.6; dz += cb * 0.6; dy += cb * 0.15;
-    }
-    // --- face width (mid and lower face) and lower-face height.
-    const band = Math.exp(-((y + 0.02) ** 2) / (2 * 0.035 * 0.035)) * smoothstep(-0.03, 0.02, z);
-    dx += x * 0.045 * clampU(f.faceWidth) * band * (1 - wEye);
-    const lf = clampU(f.lowerFace) * 0.035;
-    const yy = Math.min(0, y - ctx.sn[1]);
-    dy += yy * lf * (1 - smoothstep(-0.085, -0.115, y)) * smoothstep(-0.02, 0.02, z + 0.02);
-    return [dx, dy, dz];
-}
-
-export function sculptIdentity(positions, normals, ranges, persona, anatomy = null) {
+export function sculptIdentity(positions, normals, ranges, persona) {
     const b = persona.build;
     const female = persona.female;
     const skinEnd = ranges.head_neck[1];          // face + head/neck skin
     const eyeStart = ranges.eyeball_left[0];
     const eyeEnd = ranges.eyeball_right[1];
     const count = positions.length / 3;
-    const faceEnd = ranges.face[1];
     const age = persona.ageT;
-    const ctx = prepareFeatures(positions, ranges, anatomy, persona);
-    // Eyeballs move rigidly with their eye's field (sampled at the centre;
-    // the tilt is a roll about the optical axis, which a sphere absorbs).
-    const eyeShift = ctx ? ctx.eyes.map(c => featureDelta(c[0], c[1], c[2], ctx, false)) : null;
-    const [mouthStart, mouthEnd] = ranges.mouth_socket;
     for (let i = 0; i < count; i++) {
         const o = i * 3;
         let x = positions[o], y = positions[o + 1], z = positions[o + 2];
         const isSkin = i < skinEnd;
         const isEye = i >= eyeStart && i < eyeEnd;
-        if (ctx) {
-            let d;
-            if (isEye) d = eyeShift[i < ranges.eyeball_left[1] ? 0 : 1];
-            else {
-                const p = ctx.part ? ctx.part[i] : -1;
-                // Teeth, gums and tongue keep their place (the lips move
-                // over them); the mouth lining follows the lips.
-                if (p === ctx.teeth || p === ctx.gums || p === ctx.tongue) d = null;
-                else d = featureDelta(x, y, z, ctx, i >= mouthStart && i < mouthEnd);
-            }
-            if (d) { x += d[0]; y += d[1]; z += d[2]; }
-        }
         if (isSkin) {
             const nx = normals[o], ny = normals[o + 1], nz = normals[o + 2];
             // Facial fullness: cheeks, jowls, submental area, neck.
@@ -391,30 +237,13 @@ export function sculptIdentity(positions, normals, ranges, persona, anatomy = nu
         // The source mesh flares into the trapezius below the collar line;
         // fold that skirt into a plain neck column so the procedural
         // shoulders and clothing define the silhouette.
-        // The flare starts higher at the back and sides (the trapezius
-        // slope) than at the front, and identity modes (strongly the female
-        // dimorphism shift) raise it further: above the old fold line it
-        // stuck out sideways below the ears as triangular "fins". The clamp
-        // therefore starts just under the jaw angle, behind the jaw only
-        // (the chin, jaw line and throat are never touched).
-        if (isSkin && y < NECK_CLAMP_TOP) {
-            const dz = z - NECK_CZ;
+        if (isSkin && y < -0.102) {
             const k = smoothstep(-0.102, -0.125, y);
-            // Face-region vertices (jaw angle, submental skin) only from lower
-            // down; the flare itself is head/neck-region skin.
-            const top = i < faceEnd ? smoothstep(-0.088, -0.1, y) : smoothstep(NECK_CLAMP_TOP, NECK_CLAMP_TOP - 0.012, y);
-            // Beside and behind the neck: full clamp; in front (within ~45
-            // degrees of the midline) the jaw and chin overhang the neck and
-            // stay as they are until the collar line.
-            const behind = 1 - (1 - smoothstep(0.6, 0.95, Math.atan2(Math.abs(x), dz))) * (1 - k);
-            // The nape slopes back under the occiput: deeper ellipse behind
-            // above the collar line, so only the lateral flare is removed.
-            const back = dz < 0 ? 1 + 0.3 * (1 - k) : 1;
-            const r = Math.hypot(x / (NECK_A * b.neck), dz / (NECK_B * b.neck * back));
+            const dz = z - NECK_CZ;
+            const r = Math.hypot(x / (NECK_A * b.neck), dz / (NECK_B * b.neck));
             const limit = 1.0 + 0.04 * k;
-            if (r > limit && behind > 0) {
-                const strength = Math.max(0.95 * top, Math.min(1, k * 1.6 + 0.3) * smoothstep(-0.1, -0.104, y));
-                const f = 1 + (limit / r - 1) * strength * behind;
+            if (r > limit) {
+                const f = 1 + (limit / r - 1) * Math.min(1, k * 1.6 + 0.3);
                 x *= f;
                 z = NECK_CZ + dz * f;
             }
@@ -431,50 +260,4 @@ export function sculptIdentity(positions, normals, ranges, persona, anatomy = nu
         positions[o + 1] = 0.02 + (y - 0.02) * s;
         positions[o + 2] = 0.03 + (z - 0.03) * s;
     }
-    if (ctx) sealLips(positions, ranges, anatomy, ctx);
-}
-
-/**
- * Second lip-seal pass on the finished head. The seal in featureDelta is
- * measured before sculpting; the later lip/chin balance, fullness and age
- * terms reopen part of it (median 0.3 mm, up to 1.4 mm), enough to show a
- * line of teeth on a closed mouth. Re-measure the inner-lip gap and close
- * it the same way: upper lip down, lower lip up, fading out to the corners.
- */
-function sealLips(P, ranges, anatomy, ctx) {
-    // The falloff starts at the lip margin, so a pass closes most but not
-    // all of a wider gap: a few passes converge.
-    for (let pass = 0; pass < 3; pass++) {
-        if (!sealPass(P, ranges, anatomy, ctx)) break;
-    }
-}
-
-function sealPass(P, ranges, anatomy, ctx) {
-    const lm = anatomy.landmarks;
-    const at = k => [P[lm[k] * 3], P[lm[k] * 3 + 1], P[lm[k] * 3 + 2]];
-    const up = [at(61), at(62), at(63)], lo = [at(67), at(66), at(65)];
-    const gaps = up.map((u, k) => u[1] - lo[k][1]);
-    if (Math.max(...gaps) <= 0.00015) return false;
-    const cl = at(48), cr = at(54);
-    const cornerX = (Math.abs(cl[0]) + Math.abs(cr[0])) / 2;
-    const yMid = (up[1][1] + lo[1][1]) / 2;
-    const zMin = up[1][2] - 0.03;
-    const [mouthStart, mouthEnd] = ranges.mouth_socket;
-    const faceEnd = ranges.face[1];
-    for (let i = 0; i < P.length / 3; i++) {
-        if (i >= faceEnd && (i < mouthStart || i >= mouthEnd)) continue;
-        const p = ctx.part ? ctx.part[i] : -1;
-        if (p === ctx.teeth || p === ctx.gums || p === ctx.tongue) continue;
-        const o = i * 3;
-        const x = P[o], y = P[o + 1], z = P[o + 2];
-        if (z < zMin || Math.abs(y - yMid) > 0.012) continue;
-        const g = x < 0 ? gaps[0] + (gaps[1] - gaps[0]) * smoothstep(-0.01, 0, x) : gaps[1] + (gaps[2] - gaps[1]) * smoothstep(0, 0.01, x);
-        // Lips meet (slightly pressed) out to near the corners.
-        const close = Math.max(0, g + 0.0002) * (1 - smoothstep(0.6 * cornerX, 0.95 * cornerX, Math.abs(x))) * smoothstep(zMin, zMin + 0.01, z);
-        if (close <= 0) continue;
-        const half = close * 0.5;
-        if (y >= yMid) P[o + 1] -= half * (1 - smoothstep(0.0005, 0.009, y - yMid));
-        else P[o + 1] += half * (1 - smoothstep(0.0005, 0.011, yMid - y));
-    }
-    return true;
 }

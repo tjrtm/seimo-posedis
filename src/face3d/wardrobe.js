@@ -47,21 +47,13 @@ export class TorsoModel {
         this.female = persona.female;
         const build = persona.build;
         const scale = build.headScale / (this.female ? 0.965 : 1);
-        // Per-persona body variation (own stream: the persona's draws stay put).
-        const br = mulberry32((persona.seed || 1) ^ 0x5401de);
-        const ageT = persona.ageT ?? 0.5;
-        // Jacket shoulder half-width (lightly padded); the body is inside that.
-        this.shoulder = (this.female ? 0.186 : 0.222) * (0.965 + build.fullness * 0.05 + (br() - 0.5) * 0.04) * scale;
+        // Jacket shoulder half-width (padded); the body is inside that.
+        this.shoulder = (this.female ? 0.19 : 0.228) * (0.975 + build.fullness * 0.05) * scale;
         this.bodyShoulder = this.shoulder - JACKET_OFFSET - 0.006;
         this.chest = (this.female ? 0.094 : 0.108) + build.fullness * 0.014;
-        // dx/dy of the shoulder line. Real shoulders slope ~24-30 deg (more
-        // with age and on narrow frames); a flat 22 deg line with a square,
-        // padded corner read as a mannequin.
-        this.slope = (this.female ? 2.0 : 2.1) + (br() - 0.5) * 0.3 - 0.22 * ageT + 0.12 * build.fullness;
-        // Corner radius between trapezius and arm line (rounder = natural).
-        this.corner = 0.056 + br() * 0.014;
-        // Padding of the jacket shoulder (0 = soft, unstructured).
-        this.padding = this.female ? 0.35 + 0.3 * br() : 0.45 + 0.35 * br();
+        // dx/dy of the shoulder line (~22-24 deg nominal; the camera looks
+        // slightly down on the shoulders, which flattens it on screen).
+        this.slope = this.female ? 2.3 : 2.35;
         this.yTrap = this.female ? -0.124 : -0.142;      // neck-shoulder point (higher on women: shorter visible neck)
         this.aNeck = neck.a + 0.0015;
         // The neck flares into the trapezius over the first `flare` metres of drop.
@@ -80,7 +72,7 @@ export class TorsoModel {
         const d = Math.max(0, this.yTrap - y);
         const lineX = this.aNeck + (d - this.flare * (1 - Math.exp(-d / this.flare))) * this.slope;
         const armX = this.bodyShoulder - Math.max(0, this.yAcromion - 0.025 - y) * 0.11;
-        const a = smin(lineX, armX, this.corner);
+        const a = smin(lineX, armX, 0.045);
         const depthU = smoothstep(this.yTrap + 0.005, -0.27, y);
         const bNeck = n.b + 0.0015;
         const b = bNeck + (this.chest - bNeck) * Math.pow(depthU, 0.7);
@@ -106,20 +98,11 @@ export class TorsoModel {
         return this.neck.profile ? this._profile(this.neck.profile, y, phi) : 0;
     }
 
-    /**
-     * Neck surface radius for collars: a mean-smoothed copy of the measured
-     * profile, never inside the raw mesh radius (so a collar touches the neck
-     * all round instead of standing off where the neck is narrower than its
-     * widest neighbour). Falls back to the measured ellipse.
-     */
+    /** Smoothed neck surface radius for collars (ellipse fallback). */
     neckRadius(y, phi) {
         const n = this.neck;
         const sp = Math.sin(phi), cp = Math.cos(phi);
         const ell = 1 / Math.sqrt((sp * sp) / (n.a * n.a) + (cp * cp) / (n.b * n.b));
-        if (n.mean && n.profile) {
-            const m = this._profile(n.mean, y, phi);
-            if (m > 0) return Math.max(m, this._profile(n.profile, y, phi), ell * 0.8);
-        }
         const m = n.smooth ? this._profile(n.smooth, y, phi) : 0;
         return Math.max(m, ell * 0.97);
     }
@@ -242,26 +225,8 @@ export function measureNeck(baked, skinEnd) {
             smooth[row * PROFILE_BINS + b] = m;
         }
     }
-    // Mean-smoothed copy (circular box blur over +-2 bins, +-1 row): follows
-    // the neck's real shape, for collars that hug it.
-    const mean = new Float32Array(profile.length);
-    for (let row = 0; row < PROFILE_ROWS; row++) {
-        for (let b = 0; b < PROFILE_BINS; b++) {
-            let m = 0, w = 0;
-            for (let dr = -1; dr <= 1; dr++) {
-                const rr = clamp(row + dr, 0, PROFILE_ROWS - 1);
-                for (let db = -2; db <= 2; db++) {
-                    const k = (dr === 0 ? 2 : 1) * (3 - Math.abs(db));
-                    m += profile[rr * PROFILE_BINS + (b + db + PROFILE_BINS) % PROFILE_BINS] * k;
-                    w += k;
-                }
-            }
-            mean[row * PROFILE_BINS + b] = m / w;
-        }
-    }
     neck.profile = profile;
     neck.smooth = smooth;
-    neck.mean = mean;
     return neck;
 }
 
@@ -790,8 +755,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
     const hb = phi => (1 - Math.cos(phi)) / 2;
     const bandBottom = phi => lerp(band.fb, band.bb, Math.pow(hb(phi), 0.8));
     const bandTop = phi => lerp(band.ft, band.bt, Math.pow(hb(phi), 0.65)) - (openShirt ? 0.016 * Math.pow(Math.max(0, Math.cos(phi)), 3) : 0);
-    // (Measured, not assumed: the band sits just outside the neck surface.)
-    const bandR = (y, phi, extra = 0) => torso.neckRadius(y, phi) + 0.0017 + extra;
+    const bandR = (y, phi, extra = 0) => torso.neckRadius(y, phi) + 0.0026 + extra;
     const bandPoint = (y, phi, extra, out) => {
         const r = bandR(y, phi, extra);
         out.set(cx + Math.sin(phi) * r, y, neck.cz + Math.cos(phi) * r);
@@ -921,10 +885,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         const a = Math.abs(Math.atan2(Math.sin(phi), Math.cos(phi)));
         return front + (side - front) * smoothstep(0, 1.5, a) + (back - side) * smoothstep(2.2, Math.PI, a);
     };
-    // Round neckline: a real U that dips at the front towards the sternal
-    // notch (a nearly level cut read as a stiff bib), never below the skin.
-    const crewFront = Math.max(-0.164, Math.min(-0.152, (neck.bottomFront ?? -0.2) + 0.008));
-    const crewTop = necklineY(crewFront, -0.139, -0.129);
+    const crewTop = necklineY(-0.152, -0.137, -0.128);
     {
         // Front panel(s) inside the jacket; sides reach under the collar.
         const halves = vOpen(-0.15) > 0 ? [-1, 1] : [0];
@@ -953,13 +914,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
                 const fold = Math.sin(phi * 18 + y * 30) * 0.0006 * smoothstep(-0.18, -0.35, y);
                 off += fold;
                 if (top === 'blouse') off += 0.0018 * Math.sin(phi * 9 + 1.3) * smoothstep(-0.16, -0.3, y);
-                if (top === 'crew') {
-                    off += 0.0008 * smoothstep(0.004, 0, Math.abs(y - topY));
-                    // Soft knit folds below the neckline (the fabric eases
-                    // round the neck and over the chest, a few shallow ripples).
-                    const near = smoothstep(topY - 0.045, topY - 0.006, y) * (1 - smoothstep(topY - 0.004, topY, y));
-                    off += near * (0.0009 * Math.sin(phi * 9 + 0.7 + asym.knotShift * 400) + 0.0005 * Math.sin(phi * 17 - 1.1)) * (0.5 + 0.5 * Math.max(0, Math.cos(phi)));
-                }
+                if (top === 'crew') off += 0.0012 * smoothstep(0.004, 0, Math.abs(y - topY)) ;
                 torso.point(y, phi, off, p);
                 // AO: under the collar band, along the jacket opening, beside the tie.
                 let ao = 1;
@@ -982,7 +937,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
             add(fixWinding(gridGeometry(4, 72, (u, v, p) => {
                 const phi = (v - 0.5) * 2 * Math.PI;
                 const y = crewTop(phi) - u * 0.008;
-                torso.point(y, phi, 0.0012 + 0.0006 * Math.sin(u * Math.PI), p);
+                torso.point(y, phi, 0.0019 + 0.0008 * Math.sin(u * Math.PI), p);
                 return 0.85 + 0.15 * Math.sin(u * Math.PI);
             }, uv, shirtTile), torso), shirtMat, 'neckband');
         }
@@ -1022,7 +977,7 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
             // Slight cone: band hugs at the top, sits off the neck at the bottom.
             // Open collars: the unbuttoned band ends lean away from the neck.
             const flare = openShirt ? 0.007 * Math.pow(Math.max(0, Math.cos(phi)), 4) * u : 0;
-            bandPoint(y, phi, 0.0009 * (1 - u) + 0.0005 * Math.sin(u * Math.PI) + flare, p);
+            bandPoint(y, phi, 0.0012 * (1 - u) + 0.0006 * Math.sin(u * Math.PI) + flare, p);
             return 0.8 + 0.2 * u;
         }, uv, shirtTile), torso), shirtMat, 'collar-band');
         // Top button of the band (open shirts show it, closed ones hide it under the knot).
@@ -1204,26 +1159,11 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
         const sp = Math.abs(Math.sin(phi));
         const front = Math.max(0, Math.cos(phi));
         let off = JACKET_OFFSET;
-        // Lightly padded shoulder over the sleeve head (persona-dependent:
-        // soft, unstructured shoulders on some jackets).
-        const pad = torso.padding;
-        off += 0.0035 * pad * smoothstep(0.7, 1, sp) * gauss((y - (yA - 0.015)) / 0.045, 1);
-        off += 0.003 * pad * smoothstep(0.88, 1, sp) * gauss((y - (yA + 0.002)) / 0.026, 1);
+        // Padded, slightly roped shoulder: square corner over the sleeve head.
+        off += 0.0035 * smoothstep(0.7, 1, sp) * gauss((y - (yA - 0.015)) / 0.045, 1);
+        off += 0.003 * smoothstep(0.88, 1, sp) * gauss((y - (yA + 0.002)) / 0.026, 1);
         const pt = torso.point(y, phi, 0, tmpV);
         const X = Math.abs(pt.x - cx);
-        // Cloth over the shoulder: shallow folds running from the collar out
-        // towards the shoulder point, and slight sag between the collar and
-        // the shoulder, so the jacket does not read inflated.
-        {
-            const shoulderBand = smoothstep(torso.aNeck + 0.02, torso.aNeck + 0.05, X) * smoothstep(Sb + 0.005, Sb - 0.03, X)
-                * gauss((y - (torso.yTrap - 0.012 - Math.max(0, X - torso.aNeck) / torso.slope)) / 0.022, 1);
-            if (shoulderBand > 0.01) {
-                const side = Math.sin(phi) >= 0 ? 1 : 0;
-                const ph = asym.folds[side].ang * 9.0;
-                const along = X * 0.94 - y * 0.34;
-                off += shoulderBand * (0.00055 * Math.sin(along * 210 + ph) + 0.00035 * Math.sin(along * 330 - ph * 1.7) - 0.0008);
-            }
-        }
         // Armhole seam runs down from the shoulder point, curving inwards.
         const t = clamp((yA - y) / 0.2, 0, 1);
         const seamX = Sb - 0.026 - 0.02 * t * t;
@@ -1344,8 +1284,6 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
                 extra += 0.0042 * asym.roll[side > 0 ? 1 : 0] * (1 - smoothstep(0, 0.32, v)) * (0.45 + 0.55 * topFade);
                 if (v < 0.05) extra -= 0.007 * Math.pow(1 - v / 0.05, 2);
                 extra += 0.0012 * Math.sin(Math.PI * v);
-                // Soft ripples along the roll (cloth, not a moulded plate).
-                extra += 0.0004 * Math.sin(uu * 36 + side * 1.3 + asym.roll[side > 0 ? 1 : 0] * 3) * (1 - smoothstep(0.1, 0.6, v)) * topFade;
                 jacketPoint(y, phi, extra, p);
                 let ao = 1 - 0.45 * Math.pow(1 - smoothstep(0, 0.06, v), 2);
                 ao *= 1 - 0.22 * Math.exp(-uu * (G0.y - B.y) / 0.003);
@@ -1558,24 +1496,20 @@ export function* buildWardrobeSteps(persona, neck, deformUniforms, options = {})
             if (top === 'crew') return crewTop(phi);
             return lapels ? collarFoldY(phiToV(Math.abs(phi), phiF0)) : collarlessTop(phi);
         };
-        const height = 0.024;
-        const g = gridGeometry(12, 96, (u, v, p) => {
+        const height = 0.022;
+        const g = gridGeometry(10, 72, (u, v, p) => {
             const phi = (v - 0.5) * Math.PI * 2;
             const y = edgeY(phi) - 0.002 + u * height;
             const r = Math.max(torso.meshRadius(y, phi), torso.neckRadius(y, phi) * 0.98) + 0.0007;
             p.set(cx + Math.sin(phi) * r, y, neck.cz + Math.cos(phi) * r);
-            // Contact shadow: a dark, narrow core where cloth touches skin and
-            // a wide soft falloff (light blocked by the collar).
-            const k = 0.55 * Math.pow(1 - u, 5) + 0.45 * Math.pow(1 - u, 1.6);
-            // Stronger at the sides and back where the collar hugs the neck;
-            // an open collar only touches behind and at the sides.
-            let strength = (top === 'shirt' ? 0.6 : 0.45) * (0.7 + 0.3 * hb(phi));
-            if (openShirt) strength *= smoothstep(0.5, 1.4, Math.abs(phi));
+            const k = Math.pow(1 - u, 2.2);
+            // Stronger at the sides and back where the collar hugs the neck.
+            const strength = (top === 'shirt' ? 0.55 : 0.4) * (0.7 + 0.3 * hb(phi));
             return 1 - strength * k;
         }, () => [0, 0]);
         const ring = add(g, aoMat, 'neck-contact', { cast: false, renderOrder: 3 });
         ring.frustumCulled = false;
-        if (top === 'blouse') ring.visible = false;
+        if (top === 'blouse' || openShirt) ring.visible = false;
     }
 
     group.traverse(o => { if (o.isMesh) o.frustumCulled = false; });

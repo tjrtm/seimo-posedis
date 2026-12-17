@@ -1,10 +1,5 @@
 // Enhanced Seimas Live Stream with OpenAI + Speaches Integration
 class EnhancedSeimasLiveStream {
-    // Last-resort wait (ms) for the talking head to report a new face before
-    // the lower third changes anyway (with the stale face hidden); see
-    // armSpeakerStrapGuard. Software rendering can need over a minute per build.
-    static SPEAKER_STRAP_GUARD_MS = 150000;
-
     constructor() {
         this.isPlaying = false;
         this.currentEventIndex = 0;
@@ -3772,7 +3767,6 @@ IMPORTANT: Produce 50-60 events and respond ONLY with JSON.
         `;
         
         this.speakerStrapToken = (this.speakerStrapToken || 0) + 1;   // drop pending lower-third swaps
-        clearTimeout(this.speakerStrapGuard);
         this.speakerTitle.textContent = '';
         this.speakerParty.textContent = '';
         this.applyIdleStrap('restart');
@@ -4025,8 +4019,6 @@ IMPORTANT: Produce 50-60 events and respond ONLY with JSON.
         const strapToken = this.speakerStrapToken = (this.speakerStrapToken || 0) + 1;
         const applyStrap = () => {
             if (strapToken !== this.speakerStrapToken) return;
-            this.speakerStrapShown = strapToken;
-            clearTimeout(this.speakerStrapGuard);
             this.idleStrapKind = null;
             this.speakerName.textContent = event.speaker;
             this.speakerTitle.textContent = event.title || '';
@@ -4045,12 +4037,9 @@ IMPORTANT: Produce 50-60 events and respond ONLY with JSON.
         if (this.animatedFace && typeof this.animatedFace.setSpeaker === 'function') {
             const info = this.faceInfoForEvent(event);
             if (this.animatedFace.supportsSpeakerSync) {
-                // The strap keeps the name of the face on screen until the new
-                // face is shown (onShown), however long the build takes (slow
-                // GPUs and software rendering need tens of seconds). The head
-                // also reports when it falls back to a 2D face.
                 this.animatedFace.setSpeaker(info, { onShown: applyStrap });
-                this.armSpeakerStrapGuard(strapToken, applyStrap);
+                // Safety net only: the head always reports (or is superseded).
+                setTimeout(applyStrap, 10000);
             } else {
                 this.animatedFace.setSpeaker(info);
                 applyStrap();
@@ -4075,24 +4064,6 @@ IMPORTANT: Produce 50-60 events and respond ONLY with JSON.
         this.addLiveUpdate(event.timestamp, event.update, eventIndex);
 
         this.playAudioForEvent(eventIndex, event);
-    }
-
-    // Last resort for the lower third: the head reports every face change (or
-    // switches to a 2D face, which reports at once), so this only fires if it
-    // stays silent for minutes (e.g. a build that died). Then the stale face is
-    // hidden first and the new name applied, so a name is never shown over
-    // another speaker's face. Only the latest request is guarded.
-    armSpeakerStrapGuard(token, applyStrap) {
-        clearTimeout(this.speakerStrapGuard);
-        if (this.speakerStrapShown === token) return;
-        this.speakerStrapGuard = setTimeout(() => {
-            if (token !== this.speakerStrapToken || this.speakerStrapShown === token) return;
-            const face = this.animatedFace;
-            if (face && typeof face.concealPendingFace === 'function') {
-                try { face.concealPendingFace(); } catch (error) { console.warn('Nepavyko paslėpti veido / could not hide the face:', error); }
-            }
-            applyStrap();
-        }, EnhancedSeimasLiveStream.SPEAKER_STRAP_GUARD_MS);
     }
 
     // Text-timed lip motion for an event that has no audio (TTS off or failed).

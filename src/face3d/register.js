@@ -16,9 +16,6 @@
  *        onShown(info) fires when the new face is on screen (mid-dissolve in
  *        3D, immediately for the 2D faces) so the lower third can follow.
  *   .prepareSpeaker(info)                  (hint: pre-build the next speaker)
- *   .concealPendingFace()                  (last resort: hide the old face
- *        while a requested one is still being built; shown again with the
- *        next delivered onShown, a 2D fallback or destroy)
  *   .syncWithAudioElement(audioEl, text)   .detachExternalAudio()
  *   .speak(text, rate) → Promise            .setRate(rate)
  *   .setLanguage('lt' | 'en')              .stop()   .destroy()
@@ -54,14 +51,6 @@ function hasWebGL2() {
     }
 }
 
-function ensureConcealStyle() {
-    if (document.getElementById('seimas-head-conceal-style')) return;
-    const style = document.createElement('style');
-    style.id = 'seimas-head-conceal-style';
-    style.textContent = '.seimas-head-concealed canvas { visibility: hidden !important; }';
-    document.head.appendChild(style);
-}
-
 class SeimasTalkingHead {
     constructor(containerId) {
         this.containerId = containerId;
@@ -70,7 +59,6 @@ class SeimasTalkingHead {
         this.kind = 'loading';          // 'loading' | '3d' | 'fallback' | 'none'
         this.supportsSpeakerSync = true;  // setSpeaker(info, { onShown }) is honoured
         this._shown = null;             // latest onShown not yet delivered
-        this._concealEl = null;         // placeholder over a hidden stale face
         this.impl = null;
         this.destroyed = false;
         // Recorded state replayed into whichever implementation ends up active.
@@ -149,7 +137,6 @@ class SeimasTalkingHead {
             try { previous.destroy(); } catch (e) { /* ignore */ }
         }
         this._clearLoading();
-        this._reveal();
         this.container.innerHTML = '';
         this._flushShown();
         const candidates = [window.RealisticFace, window.AnimatedFace].filter(c => typeof c === 'function');
@@ -198,7 +185,6 @@ class SeimasTalkingHead {
     setSpeaker(info, { onShown = null } = {}) {
         this.state.speaker = info ? Object.assign({}, info) : null;
         this._shown = onShown ? { cb: onShown, info } : null;
-        if (!onShown) this._reveal();
         if (this.kind === '3d' && this.impl) {
             this.impl.setSpeaker(info, { onShown: this._takeShown() });
             return;
@@ -220,37 +206,8 @@ class SeimasTalkingHead {
         return () => {
             if (this._shown !== entry) return;
             this._shown = null;
-            this._reveal();
             try { entry.cb(entry.info); } catch (error) { console.warn('Seimas talking head: onShown failed', error); }
         };
-    }
-
-    // Hides the face on screen while a requested speaker is still pending (the
-    // caller is about to label the picture with the new name), behind the
-    // bilingual loading placeholder. No-op when nothing is pending.
-    concealPendingFace() {
-        if (!this._shown || this.kind !== '3d' || this._concealEl) return false;
-        ensureConcealStyle();
-        // (A class, so a dissolve snapshot of the old face that the renderer
-        // adds meanwhile stays hidden too.)
-        this.container.classList.add('seimas-head-concealed');
-        const el = document.createElement('div');
-        el.className = 'seimas-head-loading';
-        el.setAttribute('role', 'status');
-        el.innerHTML = '<div class="seimas-head-loading__silhouette"></div><div class="seimas-head-loading__bar"><i></i></div><span></span>';
-        el.querySelector('span').textContent = COPY[this.state.language].loading;
-        this._concealEl = el;
-        this.container.appendChild(el);
-        return true;
-    }
-
-    _reveal() {
-        if (!this._concealEl) return;
-        if (this._concealEl.parentNode) this._concealEl.parentNode.removeChild(this._concealEl);
-        this._concealEl = null;
-        // The dissolve snapshot still shows the old face: drop it.
-        for (const el of this.container.querySelectorAll('.seimas-head3d-dissolve')) el.parentNode.removeChild(el);
-        this.container.classList.remove('seimas-head-concealed');
     }
 
     _flushShown() {
@@ -281,10 +238,8 @@ class SeimasTalkingHead {
 
     setLanguage(language) {
         this.state.language = language === 'en' ? 'en' : 'lt';
-        for (const holder of [this.loadingEl, this._concealEl]) {
-            const label = holder && holder.querySelector('span');
-            if (label) label.textContent = COPY[this.state.language].loading;
-        }
+        const label = this.loadingEl && this.loadingEl.querySelector('span');
+        if (label) label.textContent = COPY[this.state.language].loading;
         this._call('setLanguage', this.state.language);
     }
 
@@ -296,7 +251,6 @@ class SeimasTalkingHead {
     destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
-        this._reveal();
         this._flushShown();
         this._clearLoading();
         this._call('destroy');

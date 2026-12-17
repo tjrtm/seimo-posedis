@@ -20,12 +20,6 @@ const cache = new Map();         // stem -> Promise<THREE.Texture|null>
 const loaded = new Map();        // stem -> THREE.Texture (settled cache entries)
 const FADE_MS = 300;
 const failed = new Set();
-// Shared smear mask (tools/face_assets/build_photo_smear.py): where the
-// transfer magnified its source into streaks, the shader fades the detail.
-let smearPromise = null;
-let smearTexture = null;
-let smearSettled = false;
-let blackTexture = null;
 
 export function neutralPhotoTexture() {
     if (!neutralTexture) {
@@ -33,29 +27,6 @@ export function neutralPhotoTexture() {
         neutralTexture.needsUpdate = true;
     }
     return neutralTexture;
-}
-
-/** 1x1 zero texture: no smear, until the mask has loaded. */
-export function neutralSmearTexture() {
-    if (!blackTexture) {
-        blackTexture = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
-        blackTexture.needsUpdate = true;
-    }
-    return blackTexture;
-}
-
-function loadSmear() {
-    if (!smearPromise) {
-        smearPromise = new Promise(resolve => {
-            new THREE.TextureLoader().load(ASSET_BASE + 'skin_photo_smear.png', tex => {
-                tex.colorSpace = THREE.NoColorSpace;
-                smearTexture = tex;
-                smearSettled = true;
-                resolve(tex);
-            }, undefined, () => { smearSettled = true; resolve(null); });
-        });
-    }
-    return smearPromise;
 }
 
 /**
@@ -129,13 +100,8 @@ export function applyPhotoSkin(uniforms, persona) {
         uniforms.uPhotoMix.value = choice.mix;
     };
     const pa = loadPhoto(choice.a), pb = loadPhoto(choice.b);
-    const ps = loadSmear();
-    if (uniforms.tPhotoSmear) {
-        if (smearTexture) uniforms.tPhotoSmear.value = smearTexture;
-        else ps.then(tex => { if (tex) uniforms.tPhotoSmear.value = tex; });
-    }
     // Cached maps go in with the new face itself (no procedural frame).
-    if (loaded.has(choice.a) && loaded.has(choice.b) && smearSettled) {
+    if (loaded.has(choice.a) && loaded.has(choice.b)) {
         show(loaded.get(choice.a), loaded.get(choice.b));
         uniforms.uPhotoReady.value = 1;
         globalThis.__seimasPhotoSkinPending = Promise.resolve(true);
@@ -143,7 +109,7 @@ export function applyPhotoSkin(uniforms, persona) {
     }
     uniforms.uPhotoReady.value = 0;
     const started = performance.now();
-    const pending = Promise.all([pa, pb, ps]).then(([ta, tb]) => {
+    const pending = Promise.all([pa, pb]).then(([ta, tb]) => {
         if (uniforms.tPhotoA.userData !== token) return false;      // superseded
         if (!ta || !tb) {
             uniforms.tPhotoA.value = neutralPhotoTexture();

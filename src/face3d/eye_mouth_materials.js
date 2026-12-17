@@ -2,7 +2,7 @@
 // with area-light catchlights, lid occlusion, tear line, eyelashes) and
 // mouth interior (teeth, gums, tongue) materials.
 import * as THREE from 'three';
-import { patchHeadMaterial, MOUTH_FWD_VARYING, MOUTH_FWD_VERTEX, MOUTH_CAVITY_PARS, SOFT_SHADOW_REPLACE, softenKeyShadow } from './shader_lib.js';
+import { patchHeadMaterial, MOUTH_FWD_VARYING, MOUTH_FWD_VERTEX, MOUTH_CAVITY_PARS } from './shader_lib.js';
 
 export function createEyeUniforms() {
     return {
@@ -141,42 +141,18 @@ const EYE_ALBEDO = /* glsl */`
     float pupil = 1.0 - smoothstep(pr - 0.03, pr + 0.015, ir);
     iris = mix(iris, vec3(0.003), pupil);
 
-    // --- sclera: never a flat paper white. Faintly blue-white next to the
-    // cornea on young eyes, creamier / yellower towards the periphery with
-    // age, a pink conjunctival wash and a few fine vessels towards the
-    // corners (the exposed part between the lids), soft limbal darkening.
-    float ageE = clamp((uScleraRed - 0.2) / 0.5, 0.0, 1.0);
+    // --- sclera: off-white, greyer/darker to the periphery, fine veins,
+    // a pinkish wash near the corners, slight yellowing with age.
     float cosA = along / max(length(l), 1e-5);
     float periphery = smoothstep(0.88, 0.3, cosA);
     float sideways = abs(dot(normalize(perp + 1e-6), refU));
-    // Across the visible part (between the lids): limbus .. eye corners.
-    float outward = smoothstep(0.86, 0.55, cosA);
-    float corner = outward * smoothstep(0.3, 0.9, sideways);
-    vec3 sclera = uScleraTint * mix(1.0, 0.74, periphery) * (1.0 - 0.06 * outward);
-    sclera *= mix(vec3(1.0), vec3(1.0, 0.95, 0.85), outward * (0.25 + 0.6 * ageE));
-    sclera *= mix(vec3(1.0), vec3(1.0, 0.86, 0.84), corner * (0.35 + 0.35 * uScleraRed));
-    sclera *= mix(vec3(1.0), vec3(0.975, 0.99, 1.02), (1.0 - outward) * (1.0 - ageE));
-    // Low-frequency mottling (no flat fill).
-    sclera *= 0.95 + 0.1 * eyeNoise(vec2(ang * 2.2, cosA * 7.0) + seed);
-    // Vessels: ridges of anisotropic noise run roughly from the corners
-    // towards the cornea (fine along the angle, slow along the radius),
-    // wavy and branching; strongest near the corners, gone before the
-    // limbus. Below ~0.25 mm per pixel they would sparkle: only their mean
-    // tint stays.
-    float fwE = length(fwidth(vEyeLocal));
-    float vVis = 1.0 - smoothstep(0.00012, 0.0004, fwE);
-    float wob = 0.35 * eyeNoise(vec2(cosA * 11.0, ang * 1.5) + seed * 1.7);
-    float v1 = 1.0 - abs(2.0 * eyeRadialNoise(ang + wob * 0.2, cosA * 2.4 + seed, 34.0, 1.0) - 1.0);
-    float v2 = 1.0 - abs(2.0 * eyeRadialNoise(ang - wob * 0.3, cosA * 4.0 + seed * 2.3, 86.0, 1.0) - 1.0);
-    float vessel = pow(v1, 10.0) * 0.9 + pow(v2, 16.0) * 0.5;
-    float vMask = smoothstep(0.15, 0.8, outward) * (0.3 + 0.7 * smoothstep(0.4, 0.95, sideways));
-    float vAmt = vMask * (0.35 + 0.5 * uScleraRed);
-    vec3 vesselC = vec3(0.5, 0.17, 0.15) * dot(sclera, vec3(0.3, 0.55, 0.15)) * 1.6;
-    sclera = mix(sclera, vesselC, clamp(vessel * vAmt * vVis, 0.0, 0.6));
-    sclera *= mix(vec3(1.0), vec3(1.0, 0.94, 0.93), vAmt * (1.0 - vVis) * 0.5);
-    // Limbal transition: a soft, slightly cool darkening around the cornea.
-    float limbSoft = smoothstep(1.5, 1.0, ir) * front;
-    sclera *= mix(vec3(1.0), vec3(0.8, 0.8, 0.83), limbSoft * limbSoft);
+    float veinN = eyeRadialNoise(ang, cosA * 3.0 + seed, 54.0, 9.0) * 0.6 + eyeRadialNoise(ang, cosA * 7.0 + seed, 120.0, 14.0) * 0.4;
+    float veins = smoothstep(0.62, 0.8, veinN) * periphery * sideways;
+    vec3 sclera = uScleraTint * mix(1.0, 0.68, periphery);
+    sclera = mix(sclera, vec3(0.6, 0.28, 0.25) * 0.8, veins * (0.25 + uScleraRed * 0.5));
+    sclera = mix(sclera, sclera * vec3(1.0, 0.86, 0.84), periphery * sideways * 0.5);
+    // Limbal transition: the sclera darkens slightly next to the cornea edge.
+    sclera *= 1.0 - 0.2 * smoothstep(1.35, 1.0, ir) * front;
 
     // Pigment reads darker than the raw palette once refracted and wet.
     iris *= 0.82;
@@ -232,7 +208,7 @@ export function createInnerEyeMaterial(deformUniforms, eyeUniforms) {
     });
     patchHeadMaterial(material, deformUniforms, {
         cacheKey: 'inner-eye',
-        defines: { SEIMAS_EYES: '', SEIMAS_SHADOW_STATIC: '' },
+        defines: { SEIMAS_EYES: '' },
         uniforms: eyeUniforms,
         vertexPars: EYE_VERTEX_PARS,
         vertexPost: EYE_VERTEX_POST,
@@ -241,10 +217,8 @@ export function createInnerEyeMaterial(deformUniforms, eyeUniforms) {
             ['#include <map_fragment>', EYE_ALBEDO],
             ['#include <roughnessmap_fragment>', 'float roughnessFactor = mix(roughness, 0.7, eyeIrisMask);'],
             ['#include <lights_physical_pars_fragment>', EYE_DIRECT],
-            ['#include <aomap_fragment>', EYE_AO],
-            SOFT_SHADOW_REPLACE
-        ],
-        onShader: softenKeyShadow
+            ['#include <aomap_fragment>', EYE_AO]
+        ]
     });
     return material;
 }
@@ -257,21 +231,6 @@ void RE_Direct_Wet( const in IncidentLight directLight, const in vec3 geometryPo
     vec3 L = directLight.direction;
     float dotNL = saturate( dot( geometryNormal, L ) );
     float dotNV = saturate( dot( geometryNormal, geometryViewDir ) );
-#ifdef WET_WINDOW
-    // Catchlight shaped like the softbox it mirrors: a soft-edged rounded
-    // rectangle in the angles between the mirrored view ray and the light,
-    // slightly brighter towards its top, rather than a round GGX dot.
-    vec3 R = reflect( - geometryViewDir, geometryNormal );
-    vec3 upV = normalize( ( viewMatrix * vec4( 0.0, 1.0, 0.0, 0.0 ) ).xyz );
-    vec3 ex = normalize( cross( upV, L ) );
-    vec3 ey = cross( L, ex );
-    vec2 wa = vec2( dot( R, ex ), dot( R, ey ) ) / vec2( 0.14, 0.17 );
-    float sq = pow( pow( abs( wa.x ), 4.0 ) + pow( abs( wa.y ), 4.0 ), 0.25 );
-    float win = smoothstep( 1.0, 0.4, sq ) * step( 0.0, dot( R, L ) ) * ( 0.85 + 0.15 * clamp( wa.y, -1.0, 1.0 ) );
-    vec3 Fw = F_Schlick( material.specularColor, material.specularF90, dotNV );
-    reflectedLight.directSpecular += directLight.color * dotNL * Fw * win * WET_WINDOW;
-    return;
-#endif
     vec3 H = normalize( L + geometryViewDir );
     float dotNH = saturate( dot( geometryNormal, H ) );
     float dotVH = saturate( dot( geometryViewDir, H ) );
@@ -303,7 +262,7 @@ export function createCorneaMaterial(deformUniforms) {
     });
     return patchHeadMaterial(material, deformUniforms, {
         cacheKey: 'cornea',
-        defines: { SEIMAS_EYES: '', WET_WIDEN: '0.03', WET_MAX: '60.0', WET_WINDOW: '20.0' },
+        defines: { SEIMAS_EYES: '', WET_WIDEN: '0.03', WET_MAX: '60.0' },
         fragmentReplace: [['#include <lights_physical_pars_fragment>', WET_DIRECT]]
     });
 }
@@ -316,7 +275,7 @@ export function createTearLineMaterial(deformUniforms) {
         ior: 1.33,
         specularIntensity: 1,
         // Applies once the renderer gives it its own envMap (see head_renderer).
-        envMapIntensity: 0.45,
+        envMapIntensity: 0.7,
         transparent: true,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
@@ -326,32 +285,8 @@ export function createTearLineMaterial(deformUniforms) {
     });
     return patchHeadMaterial(material, deformUniforms, {
         cacheKey: 'tear',
-        defines: { SEIMAS_EYES: '', SEIMAS_SHADOW_STATIC: '', WET_WIDEN: '0.04', WET_MAX: '18.0' },
-        vertexPars: 'varying vec3 vTearRest;\n',
-        vertexPost: 'vTearRest = position;\n',
-        fragmentPars: 'varying vec3 vTearRest;\n',
-        fragmentReplace: [
-            ['#include <lights_physical_pars_fragment>', WET_DIRECT],
-            // A real tear meniscus glints in short, broken segments and
-            // fades at grazing view (the far eye in a 3/4 view), where a
-            // continuous Fresnel-bright crescent read as a white line.
-            ['#include <opaque_fragment>', /* glsl */`
-            {
-                float tx = vTearRest.x * 1400.0 + vTearRest.y * 500.0;
-                float ti = floor(tx);
-                float tf = tx - ti;
-                float ta = fract(sin(ti * 12.9898) * 43758.5453);
-                float tb = fract(sin((ti + 1.0) * 12.9898) * 43758.5453);
-                float seg = mix(ta, tb, tf * tf * (3.0 - 2.0 * tf));
-                float broken = mix(0.2, 1.0, smoothstep(0.35, 0.7, seg));
-                float nv = saturate(dot(normal, normalize(vViewPosition)));
-                outgoingLight *= broken * mix(0.25, 1.0, smoothstep(0.15, 0.6, nv));
-            }
-            #include <opaque_fragment>
-            `],
-            SOFT_SHADOW_REPLACE
-        ],
-        onShader: softenKeyShadow
+        defines: { SEIMAS_EYES: '', WET_WIDEN: '0.04', WET_MAX: '30.0' },
+        fragmentReplace: [['#include <lights_physical_pars_fragment>', WET_DIRECT]]
     });
 }
 
@@ -490,7 +425,7 @@ export function createTeethMaterial(deformUniforms, mouthUniforms) {
     });
     return patchHeadMaterial(material, deformUniforms, {
         cacheKey: 'teeth',
-        defines: { SEIMAS_EYES: '', SEIMAS_SHADOW_STATIC: '' },
+        defines: { SEIMAS_EYES: '' },
         uniforms: mouthUniforms,
         vertexPars: 'varying vec3 vRest;\n' + MOUTH_FWD_VARYING,
         vertexPost: 'vRest = position;\n' + MOUTH_FWD_VERTEX,
@@ -504,41 +439,36 @@ export function createTeethMaterial(deformUniforms, mouthUniforms) {
                 // Depth falloff is lighting (mouthView): the back teeth see
                 // little of the opening and stay in the cheeks' shade.
                 mouthSetView();
-                // Per-tooth tone; tooth boundaries fall on the midline.
+                // Per-tooth tone (teeth are ~8 mm wide along the arch).
                 float ang = atan(vRest.x, vRest.z - 0.075);
-                float toothF = ang / 0.13;
+                float toothF = ang / 0.13 + 0.5;
                 float toothId = floor(toothF) + (vRest.y < -0.0335 ? 40.0 : 0.0);
-                float tone = 0.9 + 0.12 * teethHash(toothId + 3.0);
+                float tone = 0.84 + 0.18 * teethHash(toothId + 3.0);
                 // Slight per-tooth hue: some teeth yellower, some greyer.
-                vec3 hue = mix(vec3(1.0, 0.975, 0.92), vec3(0.97, 0.97, 0.965), teethHash(toothId + 17.0));
-                // Soft interdental shading: a smooth dip at the contacts, no
-                // dark lines (the gaps themselves are geometry and lighting).
-                float bnd = abs(fract(toothF) - 0.5) * 2.0;           // 1 at a contact
-                float gap = 1.0 - 0.14 * bnd * bnd * bnd;
+                vec3 hue = mix(vec3(1.0, 0.97, 0.9), vec3(0.95, 0.96, 0.97), teethHash(toothId + 17.0));
+                // Soft interproximal shading between neighbouring teeth.
+                float gap = 1.0 - 0.28 * smoothstep(0.32, 0.5, abs(fract(toothF) - 0.5));
                 // Upper/lower arch: distance from the occlusal plane (incisal edge).
                 float occl = abs(vRest.y + 0.0335);
-                float edge = smoothstep(0.0028, 0.0, occl);              // translucent tips
-                float cervical = smoothstep(0.0065, 0.0095, occl);       // towards the gums
-                vec3 c = uTeethColor * tone * hue * gap * 0.97 * vec3(1.0, 0.95, 0.92);
-                // Incisal translucency: the enamel edge lets the dark mouth
-                // through, slightly blue-grey, with a thin brighter rim.
-                c = mix(c, c * vec3(0.8, 0.84, 0.9), edge * 0.45);
-                c *= 1.0 + 0.06 * smoothstep(0.0006, 0.0, occl);
-                c = mix(c, c * vec3(0.97, 0.9, 0.78), cervical * 0.45);
-                // Molars: same enamel, only a little duller and darker (the
-                // depth falloff is the cavity lighting).
+                float edge = smoothstep(0.003, 0.0, occl);              // translucent tips
+                float cervical = smoothstep(0.006, 0.0095, occl);        // towards the gums
+                // Less green, a touch of pink (light bounced off gums and
+                // tongue): dim yellowish enamel otherwise tone-maps to olive.
+                vec3 c = uTeethColor * tone * hue * gap * 0.88 * vec3(1.0, 0.93, 0.9);
+                c = mix(c, c * vec3(0.72, 0.78, 0.86), edge * 0.6);
+                c = mix(c, c * vec3(0.95, 0.85, 0.7), cervical * 0.6);
+                // Molars are greyer/yellower and duller than the incisors.
+                // (and greyer: dim yellow enamel tone-maps to olive in shade).
                 float molar = smoothstep(0.3, 0.7, abs(ang));
-                c = mix(c, vec3(dot(c, vec3(0.3, 0.55, 0.15))) * vec3(1.0, 0.97, 0.94), molar * 0.2) * mix(1.0, 0.8, molar);
+                c = mix(c, vec3(dot(c, vec3(0.3, 0.55, 0.15))) * vec3(1.0, 0.96, 0.95), molar * 0.45) * mix(1.0, 0.58, molar);
                 // The cheeks shade the back teeth from the key light.
-                mouthDirectVis *= 1.0 - 0.6 * molar;
+                mouthDirectVis *= 1.0 - 0.7 * molar;
                 diffuseColor.rgb = c;
             }
             `],
             ['#include <lights_physical_pars_fragment>', MOUTH_DIRECT],
-            ['#include <aomap_fragment>', MOUTH_AO],
-            SOFT_SHADOW_REPLACE
-        ],
-        onShader: softenKeyShadow
+            ['#include <aomap_fragment>', MOUTH_AO]
+        ]
     });
 }
 
@@ -554,14 +484,13 @@ export function createMouthMaterial(deformUniforms, mouthUniforms) {
     });
     return patchHeadMaterial(material, deformUniforms, {
         cacheKey: 'mouth',
-        defines: { SEIMAS_EYES: '', SEIMAS_SHADOW_STATIC: '' },
+        defines: { SEIMAS_EYES: '' },
         uniforms: mouthUniforms,
         vertexPars: 'varying vec3 vRest;\nvarying float vPartM;\n' + MOUTH_FWD_VARYING,
         vertexPost: 'vRest = position;\nvPartM = aPart;\n' + MOUTH_FWD_VERTEX,
         fragmentPars: MOUTH_PARS + /* glsl */`
             varying float vPartM;
             float mouthTongue;
-            float mouthPap = 0.0;
             float mouthHash(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
             float mouthNoise(vec3 p) {
                 vec3 i = floor(p), f = fract(p);
@@ -577,36 +506,24 @@ export function createMouthMaterial(deformUniforms, mouthUniforms) {
                 // Pharynx and soft palate: darker, more purple-red mucosa.
                 float depth = clamp((0.09 - vRest.z) / 0.06, 0.0, 1.0);
                 mouthTongue = floor(vPartM + 0.5) == 4.0 ? 1.0 : 0.0;
-                // Fine, smooth papillae (no blocky cells), faded once they
-                // fall below a pixel.
-                float fwM = length(fwidth(vRest)) * 2600.0;
-                float papVis = 1.0 - smoothstep(0.5, 1.5, fwM);
-                float pap = (mouthNoise(vRest * 2600.0) - 0.5) * papVis;
-                float pap2 = (mouthNoise(vRest * 900.0 + 7.1) - 0.5);
-                vec3 gums = vec3(0.54, 0.22, 0.22) * (0.95 + 0.08 * pap2);
-                // Tongue: moist pink muscle, pinker at the tip and edges,
-                // darker and duskier towards the throat, a soft median groove
-                // and only a faint, even coat on the back of the dorsum.
-                float tip = smoothstep(0.08, 0.105, vRest.z);
-                float side = smoothstep(0.008, 0.02, abs(vRest.x));
-                float groove = exp(-pow(vRest.x / 0.0022, 2.0)) * (1.0 - tip);
-                vec3 tongue = mix(vec3(0.6, 0.27, 0.27), vec3(0.68, 0.33, 0.32), max(tip, side * 0.6));
-                tongue *= 1.0 + 0.24 * pap + 0.08 * pap2;
-                float coat = (1.0 - tip) * (1.0 - side) * smoothstep(0.1, 0.6, depth) * (0.8 + 0.4 * pap2);
-                tongue = mix(tongue, vec3(0.56, 0.4, 0.38), coat * 0.12);
-                tongue *= 1.0 - 0.2 * groove;
-                tongue = mix(tongue, tongue * vec3(0.78, 0.72, 0.78), smoothstep(0.2, 0.8, depth));
+                float papillae = mouthHash(floor(vRest * 2500.0));
+                float stipple = mouthHash(floor(vRest * 1800.0 + 3.1));
+                vec3 gums = vec3(0.52, 0.2, 0.21) * (0.93 + 0.12 * stipple);
+                // Tongue: pinker tip, median groove, patchy pale coating on the dorsum.
+                float tip = smoothstep(0.085, 0.105, vRest.z);
+                float groove = exp(-pow(vRest.x / 0.0018, 2.0)) * (1.0 - tip);
+                float coat = smoothstep(0.45, 0.75, mouthNoise(vRest * 600.0)) * (1.0 - tip) * 0.35;
+                vec3 tongue = mix(vec3(0.5, 0.21, 0.2), vec3(0.6, 0.27, 0.26), tip) * (0.88 + 0.22 * papillae);
+                tongue = mix(tongue, vec3(0.55, 0.42, 0.4), coat);
+                tongue *= 1.0 - 0.25 * groove;
                 vec3 base = mix(gums, tongue, mouthTongue);
-                base = mix(base, mix(base, vec3(dot(base, vec3(0.3, 0.55, 0.15))), 0.3) * 0.82, depth * (1.0 - mouthTongue));
-                mouthPap = pap;
+                base = mix(base, mix(base, vec3(dot(base, vec3(0.3, 0.55, 0.15))), 0.35) * 0.8, depth);
                 diffuseColor.rgb = base;
             }
             `],
-            ['#include <roughnessmap_fragment>', 'float roughnessFactor = mix(roughness, 0.36 + 0.12 * mouthPap, mouthTongue);'],
+            ['#include <roughnessmap_fragment>', 'float roughnessFactor = mix(roughness, 0.42, mouthTongue);'],
             ['#include <lights_physical_pars_fragment>', MOUTH_DIRECT],
-            ['#include <aomap_fragment>', MOUTH_AO],
-            SOFT_SHADOW_REPLACE
-        ],
-        onShader: softenKeyShadow
+            ['#include <aomap_fragment>', MOUTH_AO]
+        ]
     });
 }
